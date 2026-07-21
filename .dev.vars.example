@@ -1,0 +1,16 @@
+ENVIRONMENT=development
+APP_BASE_URL=http://localhost:3000
+OPENAI_API_KEY=replace-with-your-openai-api-key
+UMI_SIGNING_SECRET=replace-with-a-long-random-value
+BETTER_AUTH_SECRET=replace-with-at-least-32-random-characters
+GOOGLE_CLIENT_ID=replace-with-your-google-client-id
+GOOGLE_CLIENT_SECRET=replace-with-your-google-client-secret
+META_APP_ID=replace-with-your-meta-app-id
+META_APP_SECRET=replace-with-your-meta-app-secret
+META_CONFIG_ID=replace-with-your-embedded-signup-config-id
+META_SYSTEM_USER_TOKEN=replace-with-your-system-user-token
+META_VERIFY_TOKEN=replace-with-a-random-webhook-verify-token
+META_GRAPH_VERSION=v26.0
+ASAAS_API_URL=https://api-sandbox.asaas.com/v3
+ASAAS_API_KEY=replace-with-your-asaas-sandbox-key
+ASAAS_WEBHOOK_TOKEN=replace-with-a-random-webhook-token

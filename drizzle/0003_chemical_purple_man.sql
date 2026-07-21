@@ -1,0 +1,1 @@
+ALTER TABLE `billing_accounts` ADD `provider_updated_at` integer;

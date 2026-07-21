@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX `checkout_sessions_workspace_pending_unique` ON `checkout_sessions` (`workspace_id`) WHERE "checkout_sessions"."status" = 'pending';
