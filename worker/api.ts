@@ -1,4 +1,5 @@
 import { AuthConfigurationError, getUmiSession, type UmiSession } from "./auth";
+import { isSuperUser } from "./access";
 import { AsaasApiError } from "./asaas";
 import { IntegrationInputError, isRecord, readBoundedJson } from "./integration-events";
 import { prepareWorkspaceDeletion } from "./integration-router";
@@ -77,6 +78,7 @@ type KnowledgeRow = {
 type WorkspaceContext = {
   workspace: WorkspaceRow;
   bot: BotRow;
+  isSuper: boolean;
 };
 
 class ApiError extends Error {
@@ -250,11 +252,11 @@ async function workspaceFor(
       `account:${workspace.id}`,
     );
   }
-  return { workspace, bot };
+  return { workspace, bot, isSuper: umiSession.isSuper };
 }
 
-function assertWritable(workspace: WorkspaceRow): void {
-  if (["suspended", "canceled", "export_only"].includes(workspace.status)) {
+function assertWritable(context: WorkspaceContext): void {
+  if (!context.isSuper && ["suspended", "canceled", "export_only"].includes(context.workspace.status)) {
     throw new ApiError(403, "WORKSPACE_READ_ONLY", "Esta conta está disponível apenas para consulta.");
   }
 }
@@ -324,7 +326,8 @@ function isPrivateRoute(path: string): boolean {
     || path === "/api/conversations"
     || /^\/api\/conversations\/[^/]+\/(messages|handoff|resume|close)$/.test(path)
     || path === "/api/account/export"
-    || path === "/api/account";
+    || path === "/api/account"
+    || path === "/api/admin/overview";
 }
 
 async function meResponse(db: Database, umiSession: UmiSession): Promise<Response> {
@@ -341,6 +344,7 @@ async function meResponse(db: Database, umiSession: UmiSession): Promise<Respons
   const limits = planLimits(workspace.plan_code);
   return json({
     user: umiSession,
+    access: { tier: umiSession.isSuper ? "super" : "customer", unlimited: umiSession.isSuper },
     workspace: publicWorkspace(workspace),
     agent: publicAgent(bot),
     whatsapp: connection ?? null,
@@ -354,8 +358,90 @@ async function meResponse(db: Database, umiSession: UmiSession): Promise<Respons
       fileSearchCalls: usage?.file_search_calls ?? 0,
       metaMessages: usage?.meta_messages ?? 0,
       costMicrosUsd: usage?.cost_micros_usd ?? 0,
-      limits,
+      limits: umiSession.isSuper
+        ? { aiReplies: null, files: null, bytes: null }
+        : limits,
     },
+  });
+}
+
+type AdminWorkspaceRow = {
+  id: string;
+  name: string;
+  owner_name: string;
+  owner_email: string;
+  owner_email_verified: number | boolean;
+  plan_code: string;
+  status: string;
+  whatsapp_status: string | null;
+  ai_replies: number;
+  test_replies: number;
+  meta_messages: number;
+  cost_micros_usd: number;
+  created_at: number;
+};
+
+async function adminOverview(db: Database, env: Env): Promise<Response> {
+  const month = currentMonth();
+  const [totals, workspaceRows] = await Promise.all([
+    db.prepare(
+      `SELECT
+        (SELECT count(*) FROM user) AS users,
+        (SELECT count(*) FROM workspaces) AS workspaces,
+        (SELECT count(*) FROM workspaces WHERE status = 'active') AS active_workspaces,
+        (SELECT count(*) FROM whatsapp_connections WHERE status = 'connected') AS connected_whatsapps,
+        (SELECT coalesce(sum(ai_replies), 0) FROM usage_monthly WHERE month = ?1) AS ai_replies,
+        (SELECT coalesce(sum(test_replies), 0) FROM usage_monthly WHERE month = ?1) AS test_replies,
+        (SELECT coalesce(sum(meta_messages), 0) FROM usage_monthly WHERE month = ?1) AS meta_messages,
+        (SELECT coalesce(sum(cost_micros_usd), 0) FROM usage_monthly WHERE month = ?1) AS cost_micros_usd`,
+    ).bind(month).first<Record<string, number>>(),
+    db.prepare(
+      `SELECT w.id, w.name, u.name AS owner_name, u.email AS owner_email,
+        u.email_verified AS owner_email_verified, w.plan_code, w.status,
+        wc.status AS whatsapp_status,
+        coalesce(um.ai_replies, 0) AS ai_replies,
+        coalesce(um.test_replies, 0) AS test_replies,
+        coalesce(um.meta_messages, 0) AS meta_messages,
+        coalesce(um.cost_micros_usd, 0) AS cost_micros_usd,
+        w.created_at
+       FROM workspaces w
+       JOIN user u ON u.id = w.owner_id
+       LEFT JOIN whatsapp_connections wc ON wc.workspace_id = w.id
+       LEFT JOIN usage_monthly um ON um.workspace_id = w.id AND um.month = ?1
+       ORDER BY w.created_at DESC, w.id DESC LIMIT 100`,
+    ).bind(month).all<AdminWorkspaceRow>(),
+  ]);
+  const aiReplies = totals?.ai_replies ?? 0;
+  const testReplies = totals?.test_replies ?? 0;
+  return json({
+    month,
+    totals: {
+      users: totals?.users ?? 0,
+      workspaces: totals?.workspaces ?? 0,
+      activeWorkspaces: totals?.active_workspaces ?? 0,
+      connectedWhatsapps: totals?.connected_whatsapps ?? 0,
+      responses: aiReplies + testReplies,
+      aiReplies,
+      testReplies,
+      metaMessages: totals?.meta_messages ?? 0,
+      costMicrosUsd: totals?.cost_micros_usd ?? 0,
+    },
+    workspaces: workspaceRows.results.map((row) => ({
+      id: row.id,
+      name: row.name,
+      ownerName: row.owner_name,
+      ownerEmail: row.owner_email,
+      isSuper: isSuperUser(row.owner_email, Boolean(row.owner_email_verified), env.SUPER_USER_EMAIL),
+      planCode: row.plan_code,
+      status: row.status,
+      whatsappStatus: row.whatsapp_status,
+      aiReplies: row.ai_replies,
+      testReplies: row.test_replies,
+      responses: row.ai_replies + row.test_replies,
+      metaMessages: row.meta_messages,
+      costMicrosUsd: row.cost_micros_usd,
+      createdAt: row.created_at,
+    })),
   });
 }
 
@@ -364,7 +450,7 @@ async function patchAgent(
   db: Database,
   context: WorkspaceContext,
 ): Promise<Response> {
-  assertWritable(context.workspace);
+  assertWritable(context);
   const body = await bodyRecord(request);
   const allowed = new Set([
     "name",
@@ -511,7 +597,7 @@ async function uploadKnowledge(
   env: Env,
   context: WorkspaceContext,
 ): Promise<Response> {
-  assertWritable(context.workspace);
+  assertWritable(context);
   const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
   if (!contentType.startsWith("multipart/form-data")) {
     throw new ApiError(415, "UNSUPPORTED_MEDIA_TYPE", "Envie os arquivos como formulário multipart.");
@@ -544,15 +630,24 @@ async function uploadKnowledge(
   if ((aggregate?.pending ?? 0) > 0) {
     throw new ApiError(409, "UPLOAD_IN_PROGRESS", "Aguarde o envio atual terminar.");
   }
-  if ((aggregate?.count ?? 0) + files.length > limits.files || (aggregate?.bytes ?? 0) + batchBytes > limits.bytes) {
+  if (!context.isSuper
+    && ((aggregate?.count ?? 0) + files.length > limits.files
+      || (aggregate?.bytes ?? 0) + batchBytes > limits.bytes)) {
     throw new ApiError(422, "KNOWLEDGE_QUOTA", "O limite de conhecimento do plano foi atingido.");
   }
 
   const reservationBatch = crypto.randomUUID();
   const reservationIds: string[] = files.map(() => crypto.randomUUID());
   const otherBatchLock = `pending:${reservationBatch}:%`;
-  const reserved = await db.batch(files.map((file, index) => db.prepare(
-    `INSERT INTO knowledge_files
+  const reserved = await db.batch(files.map((file, index) => db.prepare(context.isSuper
+    ? `INSERT INTO knowledge_files
+      (id, workspace_id, bot_id, openai_file_id, name, media_type, bytes, status)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending'
+     WHERE NOT EXISTS (
+       SELECT 1 FROM knowledge_files WHERE workspace_id = ?2 AND bot_id = ?3
+       AND openai_file_id LIKE 'pending:%' AND openai_file_id NOT LIKE ?8
+     )`
+    : `INSERT INTO knowledge_files
       (id, workspace_id, bot_id, openai_file_id, name, media_type, bytes, status)
      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending'
      WHERE (SELECT count(*) FROM knowledge_files WHERE workspace_id = ?2 AND bot_id = ?3) < ?8
@@ -560,8 +655,7 @@ async function uploadKnowledge(
        AND NOT EXISTS (
          SELECT 1 FROM knowledge_files WHERE workspace_id = ?2 AND bot_id = ?3
          AND openai_file_id LIKE 'pending:%' AND openai_file_id NOT LIKE ?10
-       )`,
-  ).bind(
+       )`).bind(
     reservationIds[index],
     context.workspace.id,
     context.bot.id,
@@ -569,16 +663,14 @@ async function uploadKnowledge(
     names[index],
     file.type.slice(0, 120) || "application/octet-stream",
     file.size,
-    limits.files,
-    limits.bytes,
-    otherBatchLock,
+    ...(context.isSuper ? [otherBatchLock] : [limits.files, limits.bytes, otherBatchLock]),
   )));
   if (reserved.some((result) => result.meta.changes !== 1)) {
     await releaseReservations(db, context.workspace.id, reservationIds);
     throw new ApiError(409, "KNOWLEDGE_QUOTA", "Outro envio ocupou o limite disponível.");
   }
 
-  const stillWritable = await db.prepare(
+  const stillWritable = context.isSuper || await db.prepare(
     `SELECT 1 AS writable FROM workspaces WHERE id = ?1
        AND status NOT IN ('suspended', 'canceled', 'export_only') LIMIT 1`,
   ).bind(context.workspace.id).first<number>("writable");
@@ -651,7 +743,7 @@ async function removeKnowledge(
   env: Env,
   context: WorkspaceContext,
 ): Promise<Response> {
-  assertWritable(context.workspace);
+  assertWritable(context);
   const body = await bodyRecord(request);
   const fileId = typeof body.fileId === "string" ? body.fileId.trim() : "";
   if (!fileId || fileId.length > 200) {
@@ -690,6 +782,7 @@ async function reserveTestReply(
   db: Database,
   workspace: WorkspaceRow,
   connected: boolean,
+  unlimited: boolean,
 ): Promise<string> {
   const month = currentMonth();
   await db.prepare(
@@ -697,13 +790,18 @@ async function reserveTestReply(
   ).bind(workspace.id, month).run();
   const limits = planLimits(workspace.plan_code);
   const result = await db.prepare(
-    connected
+    unlimited
+      ? `UPDATE usage_monthly SET test_replies = test_replies + 1, updated_at = unixepoch() * 1000
+         WHERE workspace_id = ?1 AND month = ?2`
+      : connected
       ? `UPDATE usage_monthly SET test_replies = test_replies + 1, updated_at = unixepoch() * 1000
          WHERE workspace_id = ?1 AND month = ?2 AND ai_replies + test_replies < ?3`
       : `UPDATE usage_monthly SET test_replies = test_replies + 1, updated_at = unixepoch() * 1000
          WHERE workspace_id = ?1 AND month = ?2
          AND (SELECT coalesce(sum(test_replies), 0) FROM usage_monthly WHERE workspace_id = ?1) < ?3`,
-  ).bind(workspace.id, month, connected ? limits.aiReplies : 20).run();
+  ).bind(...(unlimited
+    ? [workspace.id, month]
+    : [workspace.id, month, connected ? limits.aiReplies : 20])).run();
   if (result.meta.changes !== 1) {
     throw new ApiError(
       429,
@@ -730,7 +828,7 @@ async function testAgent(
   umiSession: UmiSession,
   context: WorkspaceContext,
 ): Promise<Response> {
-  assertWritable(context.workspace);
+  assertWritable(context);
   const body = await bodyRecord(request);
   if (Object.keys(body).some((key) => key !== "messages")) {
     throw new ApiError(400, "INVALID_HISTORY", "A solicitação de teste contém campos inválidos.");
@@ -743,7 +841,7 @@ async function testAgent(
   const connection = await db.prepare(
     "SELECT 1 AS connected FROM whatsapp_connections WHERE workspace_id = ?1 AND status = 'connected' LIMIT 1",
   ).bind(context.workspace.id).first<{ connected: number }>();
-  const month = await reserveTestReply(db, context.workspace, Boolean(connection));
+  const month = await reserveTestReply(db, context.workspace, Boolean(connection), context.isSuper);
   let result: Awaited<ReturnType<typeof runAgentDecision>>;
   try {
     result = await runAgentDecision(env, {
@@ -865,7 +963,7 @@ async function sendHumanMessage(
   context: WorkspaceContext,
   id: string,
 ): Promise<Response> {
-  assertWritable(context.workspace);
+  assertWritable(context);
   const body = await bodyRecord(request);
   if (Object.keys(body).some((key) => key !== "text")) {
     throw new ApiError(400, "INVALID_MESSAGE", "A mensagem contém campos inválidos.");
@@ -1161,6 +1259,9 @@ async function deleteAccount(
   umiSession: UmiSession,
   context: WorkspaceContext,
 ): Promise<Response> {
+  if (umiSession.isSuper) {
+    throw new ApiError(403, "SUPER_ACCOUNT_PROTECTED", "A conta super não pode ser excluída.");
+  }
   const body = await bodyRecord(request);
   if (body.confirmation !== "EXCLUIR") {
     throw new ApiError(400, "CONFIRMATION_REQUIRED", "Confirme a exclusão com a palavra EXCLUIR.");
@@ -1245,55 +1346,59 @@ export async function handlePrivateApi(request: Request, env: Env): Promise<Resp
     const db = database(env);
 
     if (path === "/api/me") {
-      return request.method === "GET" ? meResponse(db, umiSession) : methodNotAllowed("GET");
+      return request.method === "GET" ? await meResponse(db, umiSession) : methodNotAllowed("GET");
+    }
+    if (path === "/api/admin/overview") {
+      if (!umiSession.isSuper) throw new ApiError(403, "FORBIDDEN", "Acesso administrativo restrito.");
+      return request.method === "GET" ? await adminOverview(db, env) : methodNotAllowed("GET");
     }
 
     const context = await workspaceFor(db, umiSession, false);
     if (path === "/api/agent") {
       if (request.method === "GET") return json({ agent: publicAgent(context.bot) });
-      if (request.method === "PATCH") return patchAgent(request, db, context);
+      if (request.method === "PATCH") return await patchAgent(request, db, context);
       return methodNotAllowed("GET", "PATCH");
     }
     if (path === "/api/agent/knowledge") {
-      if (request.method === "GET") return getKnowledge(db, env, context);
-      if (request.method === "POST") return uploadKnowledge(request, db, env, context);
-      if (request.method === "DELETE") return removeKnowledge(request, db, env, context);
+      if (request.method === "GET") return await getKnowledge(db, env, context);
+      if (request.method === "POST") return await uploadKnowledge(request, db, env, context);
+      if (request.method === "DELETE") return await removeKnowledge(request, db, env, context);
       return methodNotAllowed("GET", "POST", "DELETE");
     }
     if (path === "/api/agent/test") {
       return request.method === "POST"
-        ? testAgent(request, db, env, umiSession, context)
+        ? await testAgent(request, db, env, umiSession, context)
         : methodNotAllowed("POST");
     }
     if (path === "/api/conversations") {
       return request.method === "GET"
-        ? listConversations(db, context.workspace.id, url)
+        ? await listConversations(db, context.workspace.id, url)
         : methodNotAllowed("GET");
     }
 
     const messagesId = conversationId(path, "messages");
     if (messagesId) {
-      if (request.method === "GET") return listMessages(db, context.workspace.id, messagesId);
-      if (request.method === "POST") return sendHumanMessage(request, db, env, context, messagesId);
+      if (request.method === "GET") return await listMessages(db, context.workspace.id, messagesId);
+      if (request.method === "POST") return await sendHumanMessage(request, db, env, context, messagesId);
       return methodNotAllowed("GET", "POST");
     }
     for (const [action, mode] of [["handoff", "human"], ["resume", "bot"], ["close", "closed"]] as const) {
       const id = conversationId(path, action);
       if (id) {
-        if (mode === "bot") assertWritable(context.workspace);
+        if (mode === "bot") assertWritable(context);
         return request.method === "POST"
-          ? changeConversationMode(db, umiSession, context.workspace.id, id, mode)
+          ? await changeConversationMode(db, umiSession, context.workspace.id, id, mode)
           : methodNotAllowed("POST");
       }
     }
     if (path === "/api/account/export") {
       return request.method === "GET"
-        ? exportAccount(db, umiSession, context)
+        ? await exportAccount(db, umiSession, context)
         : methodNotAllowed("GET");
     }
     if (path === "/api/account") {
       return request.method === "DELETE"
-        ? deleteAccount(request, db, env, umiSession, context)
+        ? await deleteAccount(request, db, env, umiSession, context)
         : methodNotAllowed("DELETE");
     }
     if (path.startsWith("/api/conversations/")) {

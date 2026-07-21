@@ -11,6 +11,7 @@ const sections = {
   onboarding: { initialView: "wizard" as const, initialStep: 0 },
   conversas: { initialView: "inbox" as const, initialStep: 0 },
   agente: { initialView: "wizard" as const, initialStep: 0 },
+  admin: { initialView: "admin" as const, initialStep: 0 },
   "configuracoes/whatsapp": { initialView: "wizard" as const, initialStep: 4 },
   "configuracoes/plano": { initialView: "settings" as const, initialStep: 0 },
 };

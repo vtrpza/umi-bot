@@ -2,6 +2,7 @@ import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { drizzle } from "drizzle-orm/d1";
 import * as schema from "../db/schema";
+import { isSuperUser } from "./access";
 
 const SESSION_SECONDS = 60 * 60 * 24 * 7;
 
@@ -81,8 +82,10 @@ export function createAuth(env: Env, requestURL?: string) {
 export type UmiSession = {
   userId: string;
   email: string;
+  emailVerified: boolean;
   name: string;
   image: string | null;
+  isSuper: boolean;
 };
 
 export async function getUmiSession(request: Request, env: Env): Promise<UmiSession | null> {
@@ -91,7 +94,9 @@ export async function getUmiSession(request: Request, env: Env): Promise<UmiSess
   return {
     userId: session.user.id,
     email: session.user.email,
+    emailVerified: session.user.emailVerified,
     name: session.user.name,
     image: session.user.image ?? null,
+    isSuper: isSuperUser(session.user.email, session.user.emailVerified, env.SUPER_USER_EMAIL),
   };
 }

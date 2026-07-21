@@ -5,6 +5,7 @@ UMI_SIGNING_SECRET=replace-with-a-long-random-value
 BETTER_AUTH_SECRET=replace-with-at-least-32-random-characters
 GOOGLE_CLIENT_ID=replace-with-your-google-client-id
 GOOGLE_CLIENT_SECRET=replace-with-your-google-client-secret
+SUPER_USER_EMAIL=replace-with-the-verified-google-email
 META_APP_ID=replace-with-your-meta-app-id
 META_APP_SECRET=replace-with-your-meta-app-secret
 META_CONFIG_ID=replace-with-your-embedded-signup-config-id

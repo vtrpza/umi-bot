@@ -12,6 +12,7 @@ interface Env {
   BETTER_AUTH_SECRET?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  SUPER_USER_EMAIL?: string;
   META_APP_ID?: string;
   META_APP_SECRET?: string;
   META_CONFIG_ID?: string;
@@ -38,6 +39,7 @@ declare namespace Cloudflare {
     BETTER_AUTH_SECRET?: string;
     GOOGLE_CLIENT_ID?: string;
     GOOGLE_CLIENT_SECRET?: string;
+    SUPER_USER_EMAIL?: string;
     META_APP_ID?: string;
     META_APP_SECRET?: string;
     META_CONFIG_ID?: string;

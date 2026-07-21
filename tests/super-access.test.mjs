@@ -1,0 +1,282 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { isSuperUser } from "../worker/access.ts";
+
+const authSecret = "test-secret-with-at-least-thirty-two-characters";
+
+function context() {
+  return { waitUntil() {}, passThroughOnException() {} };
+}
+
+function d1Database(sqlite) {
+  function statement(sql) {
+    let values = [];
+    return {
+      bind(...nextValues) {
+        values = nextValues;
+        return this;
+      },
+      async first(column) {
+        const row = sqlite.prepare(sql).get(...values);
+        if (!row) return null;
+        return column ? row[column] ?? null : { ...row };
+      },
+      async all() {
+        return { results: sqlite.prepare(sql).all(...values).map((row) => ({ ...row })), success: true, meta: {} };
+      },
+      async run() {
+        const result = sqlite.prepare(sql).run(...values);
+        return { results: [], success: true, meta: { changes: Number(result.changes) } };
+      },
+      async raw() {
+        return sqlite.prepare(sql).all(...values).map((row) => Object.values(row));
+      },
+    };
+  }
+  const db = {
+    prepare(sql) { return statement(sql); },
+    async batch(statements) {
+      const results = [];
+      for (const prepared of statements) results.push(await prepared.run());
+      return results;
+    },
+    async exec(sql) {
+      sqlite.exec(sql);
+      return { count: 0, duration: 0 };
+    },
+    withSession() { return db; },
+  };
+  return db;
+}
+
+async function migratedDatabase() {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON");
+  for (const name of [
+    "0000_glamorous_norrin_radd.sql",
+    "0001_graceful_katie_power.sql",
+    "0002_silly_aqueduct.sql",
+    "0003_chemical_purple_man.sql",
+    "0004_lucky_skreet.sql",
+    "0005_chunky_nightshade.sql",
+  ]) {
+    const migration = await readFile(new URL(`../drizzle/${name}`, import.meta.url), "utf8");
+    sqlite.exec(migration.replaceAll("--> statement-breakpoint", ""));
+  }
+  return { sqlite, d1: d1Database(sqlite) };
+}
+
+async function sessionCookie(token) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(authSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(token));
+  return `__Host-umi_session=${token}.${Buffer.from(signature).toString("base64")}`;
+}
+
+async function builtWorker() {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("super-test", `${process.pid}-${Date.now()}-${Math.random()}`);
+  return (await import(workerUrl.href)).default;
+}
+
+function env(db) {
+  return {
+    ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
+    DB: db,
+    APP_BASE_URL: "http://localhost",
+    ENVIRONMENT: "development",
+    BETTER_AUTH_SECRET: authSecret,
+    GOOGLE_CLIENT_ID: "google-client",
+    GOOGLE_CLIENT_SECRET: "google-secret",
+    SUPER_USER_EMAIL: "  SUPER@EXAMPLE.COM  ",
+    OPENAI_API_KEY: "openai-test-key",
+    OPENAI_MODEL: "gpt-5.6-luna",
+    UMI_SIGNING_SECRET: "test-signing-secret-with-more-than-32-characters",
+    AGENT_RATE_LIMITER: { limit: async () => ({ success: true }) },
+  };
+}
+
+async function request(worker, environment, path, cookie, init = {}) {
+  const headers = new Headers(init.headers);
+  if (cookie) headers.set("cookie", cookie);
+  return worker.fetch(new Request(`http://localhost${path}`, { ...init, headers }), environment, context());
+}
+
+test("identificação super exige e-mail verificado e segredo válido", () => {
+  assert.equal(isSuperUser("Super@Example.com", true, " super@example.COM "), true);
+  assert.equal(isSuperUser("super@example.com", false, "super@example.com"), false);
+  assert.equal(isSuperUser("other@example.com", true, "super@example.com"), false);
+  assert.equal(isSuperUser("super@example.com", true, undefined), false);
+  assert.equal(isSuperUser("super@example.com", true, "not-an-email"), false);
+});
+
+test("admin, limites e proteções distinguem visitante, cliente e super", async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  try {
+    const now = Date.now();
+    const month = new Date().toISOString().slice(0, 7);
+    sqlite.prepare(
+      `INSERT INTO user (id, name, email, email_verified) VALUES
+       ('user-super', 'Super User', 'super@example.com', 1),
+       ('user-normal', 'Normal User', 'normal@example.com', 1)`,
+    ).run();
+    sqlite.prepare(
+      `INSERT INTO session (id, user_id, token, expires_at) VALUES
+       ('session-super', 'user-super', 'token-super', ?),
+       ('session-normal', 'user-normal', 'token-normal', ?)`,
+    ).run(now + 60_000, now + 60_000);
+    sqlite.prepare(
+      `INSERT INTO workspaces (id, owner_id, name, status, plan_code) VALUES
+       ('workspace-super', 'user-super', 'Operação Umi', 'suspended', 'trial'),
+       ('workspace-normal', 'user-normal', 'Cliente normal', 'active', 'trial')`,
+    ).run();
+    sqlite.prepare(
+      `INSERT INTO bots (id, workspace_id, name, status) VALUES
+       ('bot-super', 'workspace-super', 'Umi Super', 'active'),
+       ('bot-normal', 'workspace-normal', 'Umi Normal', 'active')`,
+    ).run();
+    sqlite.prepare(
+      `INSERT INTO usage_monthly
+       (workspace_id, month, ai_replies, test_replies, meta_messages, cost_micros_usd)
+       VALUES
+       ('workspace-super', ?, 120, 30, 44, 1250000),
+       ('workspace-normal', ?, 80, 20, 0, 0)`,
+    ).run(month, month);
+
+    const worker = await builtWorker();
+    const environment = env(d1);
+    const superCookie = await sessionCookie("token-super");
+    const normalCookie = await sessionCookie("token-normal");
+
+    const visitorPage = await request(worker, environment, "/app/admin", null, { headers: { accept: "text/html" } });
+    assert.equal(visitorPage.status, 302);
+    assert.match(visitorPage.headers.get("location"), /\/login\?callbackURL=%2Fapp%2Fadmin$/);
+
+    const visitorApi = await request(worker, environment, "/api/admin/overview");
+    assert.equal(visitorApi.status, 401);
+
+    const normalApi = await request(worker, environment, "/api/admin/overview", normalCookie);
+    assert.equal(normalApi.status, 403);
+    assert.equal((await normalApi.json()).code, "FORBIDDEN");
+
+    const normalPage = await request(worker, environment, "/app/admin", normalCookie, { headers: { accept: "text/html" } });
+    assert.equal(normalPage.status, 302);
+    assert.equal(new URL(normalPage.headers.get("location")).pathname, "/app");
+
+    const superPage = await request(worker, environment, "/app/admin", superCookie, { headers: { accept: "text/html" } });
+    assert.equal(superPage.status, 200);
+    assert.match(await superPage.text(), /Visão operacional/);
+
+    const superMe = await request(worker, environment, "/api/me", superCookie);
+    assert.equal(superMe.status, 200);
+    const superPayload = await superMe.json();
+    assert.equal(superPayload.user.isSuper, true);
+    assert.deepEqual(superPayload.access, { tier: "super", unlimited: true });
+    assert.equal(superPayload.usage.usedReplies, 150);
+    assert.equal(superPayload.usage.limits.aiReplies, null);
+
+    const normalMe = await request(worker, environment, "/api/me", normalCookie);
+    assert.equal(normalMe.status, 200);
+    const normalPayload = await normalMe.json();
+    assert.equal(normalPayload.user.isSuper, false);
+    assert.deepEqual(normalPayload.access, { tier: "customer", unlimited: false });
+    assert.equal(normalPayload.usage.limits.aiReplies, 100);
+
+    const overview = await request(worker, environment, "/api/admin/overview", superCookie);
+    assert.equal(overview.status, 200);
+    const overviewPayload = await overview.json();
+    assert.equal(overviewPayload.month, month);
+    assert.equal(overviewPayload.totals.users, 2);
+    assert.equal(overviewPayload.totals.responses, 250);
+    assert.equal(overviewPayload.totals.costMicrosUsd, 1250000);
+    assert.equal(overviewPayload.workspaces.find((row) => row.id === "workspace-super").isSuper, true);
+    assert.equal(JSON.stringify(overviewPayload).includes("phone_number_id"), false);
+    assert.equal(JSON.stringify(overviewPayload).includes("display_phone"), false);
+    assert.equal(JSON.stringify(overviewPayload).includes("access_token"), false);
+
+    const normalTest = await request(worker, environment, "/api/agent/test", normalCookie, {
+      method: "POST",
+      headers: { origin: "http://localhost", "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", text: "Olá" }] }),
+    });
+    assert.equal(normalTest.status, 429);
+    assert.equal((await normalTest.json()).code, "TEST_QUOTA");
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      if (String(input).endsWith("/moderations")) return Response.json({ results: [{ flagged: false }] });
+      if (String(input).endsWith("/responses")) {
+        return Response.json({
+          output_text: JSON.stringify({
+            action: "reply",
+            replyText: "Olá! Como posso ajudar?",
+            reasonCode: "greeting",
+            qualificationStage: "new",
+            capturedAnswers: [],
+            summary: null,
+          }),
+          usage: { input_tokens: 25, output_tokens: 8 },
+        });
+      }
+      throw new Error(`unexpected request: ${String(input)}`);
+    };
+    try {
+      const superTest = await request(worker, environment, "/api/agent/test", superCookie, {
+        method: "POST",
+        headers: { origin: "http://localhost", "content-type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", text: "Olá" }] }),
+      });
+      assert.equal(superTest.status, 200);
+      const updatedUsage = sqlite.prepare(
+        "SELECT test_replies, input_tokens, output_tokens, cost_micros_usd FROM usage_monthly WHERE workspace_id = ? AND month = ?",
+      ).get("workspace-super", month);
+      assert.equal(updatedUsage.test_replies, 31);
+      assert.equal(updatedUsage.input_tokens, 25);
+      assert.equal(updatedUsage.output_tokens, 8);
+      assert.ok(updatedUsage.cost_micros_usd > 1250000);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    for (const path of ["/api/billing/checkout", "/api/billing/cancel"]) {
+      const response = await request(worker, environment, path, superCookie, {
+        method: "POST",
+        headers: { origin: "http://localhost", "content-type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(response.status, 403, path);
+      assert.equal((await response.json()).code, "SUPER_BILLING_DISABLED", path);
+    }
+
+    const deletion = await request(worker, environment, "/api/account", superCookie, {
+      method: "DELETE",
+      headers: { origin: "http://localhost", "content-type": "application/json" },
+      body: JSON.stringify({ confirmation: "EXCLUIR" }),
+    });
+    assert.equal(deletion.status, 403);
+    assert.equal((await deletion.json()).code, "SUPER_ACCOUNT_PROTECTED");
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("contratos mantêm quotas normais e liberam super também no consumidor", async () => {
+  const [api, router] = await Promise.all([
+    readFile(new URL("../worker/api.ts", import.meta.url), "utf8"),
+    readFile(new URL("../worker/integration-router.ts", import.meta.url), "utf8"),
+  ]);
+  assert.match(api, /unlimited[\s\S]*test_replies = test_replies \+ 1/);
+  assert.match(api, /!context\.isSuper[\s\S]*KNOWLEDGE_QUOTA/);
+  assert.match(api, /ai_replies \+ test_replies < \?3/);
+  assert.match(router, /JOIN user owner ON owner\.id = w\.owner_id/);
+  assert.match(router, /isSuperUser\([\s\S]*env\.SUPER_USER_EMAIL/);
+  assert.match(router, /reserveAiReply\([\s\S]*superWorkspace/);
+  assert.match(router, /unlimited[\s\S]*ai_replies = ai_replies \+ 1/);
+});

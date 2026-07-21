@@ -1,4 +1,5 @@
 import { AuthConfigurationError, getUmiSession, type UmiSession } from "./auth";
+import { isSuperUser } from "./access";
 import {
   ASAAS_PLANS,
   AsaasApiError,
@@ -117,6 +118,8 @@ type InboundRow = {
   workspace_status: string;
   plan_code: string;
   trial_ends_at: number | null;
+  owner_email: string;
+  owner_email_verified: number | boolean;
   bot_name: string;
   company_name: string;
   business_description: string;
@@ -597,7 +600,7 @@ async function asaasWebhook(request: Request, env: Env): Promise<Response> {
 async function startMetaConnection(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return methodNotAllowed("POST");
   const { db, session, workspace } = await privateWorkspace(request, env);
-  if (["canceled", "export_only"].includes(workspace.status)) {
+  if (!session.isSuper && ["canceled", "export_only"].includes(workspace.status)) {
     throw new RouterError(403, "WORKSPACE_READ_ONLY", "Esta conta está disponível apenas para consulta.");
   }
   await assertAgentReady(db, workspace.id);
@@ -623,7 +626,7 @@ async function startMetaConnection(request: Request, env: Env): Promise<Response
 async function completeMetaConnection(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return methodNotAllowed("POST");
   const { db, session, workspace } = await privateWorkspace(request, env);
-  if (["canceled", "export_only"].includes(workspace.status)) {
+  if (!session.isSuper && ["canceled", "export_only"].includes(workspace.status)) {
     throw new RouterError(403, "WORKSPACE_READ_ONLY", "Esta conta está disponível apenas para consulta.");
   }
   await assertAgentReady(db, workspace.id);
@@ -655,7 +658,7 @@ async function completeMetaConnection(request: Request, env: Env): Promise<Respo
         `INSERT INTO whatsapp_connections
            (id, workspace_id, waba_id, phone_number_id, display_phone, status, updated_at)
          SELECT ?1, ?2, ?3, ?4, '', 'pending', ?5 FROM workspaces
-         WHERE id = ?2 AND status NOT IN ('canceled', 'export_only')
+         WHERE id = ?2 AND (?6 = 1 OR status NOT IN ('canceled', 'export_only'))
          ON CONFLICT(workspace_id) DO UPDATE SET
            id = excluded.id, waba_id = excluded.waba_id,
            phone_number_id = excluded.phone_number_id, display_phone = '',
@@ -667,6 +670,7 @@ async function completeMetaConnection(request: Request, env: Env): Promise<Respo
         completed.wabaId,
         completed.phoneNumberId,
         now,
+        session.isSuper ? 1 : 0,
       ).run();
       reservationChanges = reservation.meta.changes;
     } catch (error) {
@@ -870,6 +874,9 @@ async function disconnectMeta(request: Request, env: Env): Promise<Response> {
 async function createCheckout(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return methodNotAllowed("POST");
   const { db, session, workspace } = await privateWorkspace(request, env);
+  if (session.isSuper) {
+    throw new RouterError(403, "SUPER_BILLING_DISABLED", "A cobrança não se aplica à conta super.");
+  }
   if (["canceled", "export_only"].includes(workspace.status)) {
     throw new RouterError(403, "WORKSPACE_READ_ONLY", "Esta conta está disponível apenas para consulta.");
   }
@@ -1010,7 +1017,10 @@ async function createCheckout(request: Request, env: Env): Promise<Response> {
 
 async function billingStatus(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET") return methodNotAllowed("GET");
-  const { db, workspace } = await privateWorkspace(request, env);
+  const { db, session, workspace } = await privateWorkspace(request, env);
+  if (session.isSuper) {
+    throw new RouterError(403, "SUPER_BILLING_DISABLED", "A cobrança não se aplica à conta super.");
+  }
   const [billing, checkout] = await Promise.all([
     db.prepare(
       `SELECT id, workspace_id, asaas_customer_id, asaas_subscription_id, checkout_session_id, plan_code,
@@ -1161,6 +1171,9 @@ export async function prepareWorkspaceDeletion(env: Env, workspaceId: string): P
 async function cancelBilling(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return methodNotAllowed("POST");
   const { db, session, workspace } = await privateWorkspace(request, env);
+  if (session.isSuper) {
+    throw new RouterError(403, "SUPER_BILLING_DISABLED", "A cobrança não se aplica à conta super.");
+  }
   const billing = await db.prepare(
     `SELECT id, workspace_id, asaas_customer_id, asaas_subscription_id, checkout_session_id, plan_code,
        billing_cycle, status, current_period_end, grace_ends_at, canceled_at, provider_updated_at
@@ -1440,6 +1453,7 @@ async function reserveAiReply(
   workspaceId: string,
   planCode: string,
   eventId: string,
+  unlimited: boolean,
 ): Promise<boolean> {
   const month = new Date().toISOString().slice(0, 7);
   const limit = planCode === "trial"
@@ -1447,12 +1461,17 @@ async function reserveAiReply(
     : Object.hasOwn(ASAAS_PLANS, planCode)
       ? ASAAS_PLANS[planCode as PlanCode].aiReplies
       : 0;
-  if (!limit) return false;
+  if (!unlimited && !limit) return false;
   const marker = `usage:${eventId}`;
   if (await db.prepare(
     "SELECT 1 AS found FROM audit_events WHERE id = ?1 LIMIT 1",
   ).bind(marker).first<number>("found")) return true;
-  const reservation = planCode === "trial"
+  const reservation = unlimited
+    ? db.prepare(
+      `UPDATE usage_monthly SET ai_replies = ai_replies + 1,
+       updated_at = unixepoch() * 1000 WHERE workspace_id = ?1 AND month = ?2`,
+    ).bind(workspaceId, month)
+    : planCode === "trial"
     ? db.prepare(
       `UPDATE usage_monthly SET ai_replies = ai_replies + 1,
        updated_at = unixepoch() * 1000 WHERE workspace_id = ?1 AND month = ?2
@@ -1699,6 +1718,7 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
        m.provider_timestamp, c.id AS conversation_id, c.wa_contact_id AS contact_id,
        c.mode, c.opted_out_at, c.disclosure_sent_at, c.last_inbound_at,
        w.status AS workspace_status, w.plan_code, w.trial_ends_at,
+       owner.email AS owner_email, owner.email_verified AS owner_email_verified,
        b.name AS bot_name, b.company_name, b.business_description, b.tone,
        b.instructions, b.qualification_questions_json AS questions_json,
        b.privacy_url, b.vector_store_id, b.status AS bot_status,
@@ -1706,6 +1726,7 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
      FROM messages m
      JOIN conversations c ON c.id = m.conversation_id AND c.workspace_id = m.workspace_id
      JOIN workspaces w ON w.id = m.workspace_id
+     JOIN user owner ON owner.id = w.owner_id
      JOIN bots b ON b.workspace_id = m.workspace_id
      JOIN whatsapp_connections wc ON wc.workspace_id = m.workspace_id AND wc.status = 'connected'
      WHERE m.workspace_id = ?1 AND m.meta_message_id = ?2 AND m.direction = 'inbound' LIMIT 1`,
@@ -1843,15 +1864,26 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
   }
 
   const now = Date.now();
+  const superWorkspace = isSuperUser(
+    row.owner_email,
+    Boolean(row.owner_email_verified),
+    env.SUPER_USER_EMAIL,
+  );
   const billing = await db.prepare(
     "SELECT grace_ends_at FROM billing_accounts WHERE workspace_id = ?1 LIMIT 1",
   ).bind(event.workspaceId).first<{ grace_ends_at: number | null }>();
-  const entitled = row.bot_status === "active" && (
+  const entitled = row.bot_status === "active" && (superWorkspace || (
     (row.workspace_status === "trialing" && Boolean(row.trial_ends_at && row.trial_ends_at > now))
     || row.workspace_status === "active"
     || (row.workspace_status === "past_due" && Boolean(billing?.grace_ends_at && billing.grace_ends_at > now))
-  );
-  if (!entitled || !(await reserveAiReply(db, event.workspaceId!, row.plan_code, event.entityId))) {
+  ));
+  if (!entitled || !(await reserveAiReply(
+    db,
+    event.workspaceId!,
+    row.plan_code,
+    event.entityId,
+    superWorkspace,
+  ))) {
     await automaticHandoff(db, event.workspaceId!, row.conversation_id, entitled ? "quota_reached" : "automation_unavailable", event.entityId);
     return;
   }

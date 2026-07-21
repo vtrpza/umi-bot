@@ -33,6 +33,10 @@ function isPrivateAppPath(path: string): boolean {
   return path === "/app" || (path.startsWith("/app/") && !/\.[a-z0-9]+$/iu.test(path));
 }
 
+function isAdminAppPath(path: string): boolean {
+  return path === "/app/admin" || path.startsWith("/app/admin/");
+}
+
 function secureResponse(response: Response, request: Request, env: Env): Response {
   const headers = new Headers(response.headers);
   const path = new URL(request.url).pathname;
@@ -76,6 +80,9 @@ async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise
         const login = new URL("/login", url);
         login.searchParams.set("callbackURL", `${url.pathname}${url.search}`);
         return secureResponse(Response.redirect(login, 302), request, env);
+      }
+      if (isAdminAppPath(url.pathname) && !session.isSuper) {
+        return secureResponse(Response.redirect(new URL("/app", url), 302), request, env);
       }
     }
 

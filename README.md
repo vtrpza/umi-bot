@@ -105,6 +105,7 @@ UMI_SIGNING_SECRET
 BETTER_AUTH_SECRET
 GOOGLE_CLIENT_ID
 GOOGLE_CLIENT_SECRET
+SUPER_USER_EMAIL
 META_APP_ID
 META_APP_SECRET
 META_CONFIG_ID
@@ -141,6 +142,8 @@ Migrações são versionadas em `drizzle/` e nunca rodam automaticamente no Work
 - Aplicativo OAuth Web com tela de consentimento publicada para os pilotos.
 - Callback: `https://DOMINIO/api/auth/callback/google`.
 - Apenas Google OAuth está habilitado no primeiro lançamento.
+- `SUPER_USER_EMAIL` define um único superusuário por e-mail Google verificado. A comparação ignora espaços externos e caixa; configuração ausente ou inválida não concede acesso a ninguém.
+- Cadastre `SUPER_USER_EMAIL` como Worker Secret em cada ambiente, nunca como variável pública ou valor versionado.
 
 ### Meta
 

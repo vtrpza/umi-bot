@@ -3,7 +3,7 @@
 import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 
-type View = "landing" | "dashboard" | "wizard" | "inbox" | "settings";
+type View = "landing" | "dashboard" | "wizard" | "inbox" | "settings" | "admin";
 type Role = "assistant" | "user";
 
 type Message = {
@@ -58,6 +58,33 @@ type ConversationMessage = {
   createdAt: number;
 };
 
+type AdminOverview = {
+  month: string;
+  totals: {
+    users: number;
+    workspaces: number;
+    activeWorkspaces: number;
+    connectedWhatsapps: number;
+    responses: number;
+    metaMessages: number;
+    costMicrosUsd: number;
+  };
+  workspaces: Array<{
+    id: string;
+    name: string;
+    ownerName: string;
+    ownerEmail: string;
+    isSuper: boolean;
+    planCode: string;
+    status: string;
+    whatsappStatus: string | null;
+    responses: number;
+    metaMessages: number;
+    costMicrosUsd: number;
+    createdAt: number;
+  }>;
+};
+
 type HomeProps = {
   initialView?: View;
   initialStep?: number;
@@ -86,6 +113,32 @@ const toolOptions = [
     description: "Pausa a IA e entrega a conversa para sua equipe.",
   },
 ];
+
+const planNames: Record<string, string> = {
+  trial: "Teste grátis",
+  essential: "Essencial",
+  pro: "Pro",
+  scale: "Escala",
+};
+
+const workspaceStatusNames: Record<string, string> = {
+  trial_pending: "Aguardando conexão",
+  trialing: "Em teste",
+  active: "Ativo",
+  past_due: "Em atraso",
+  suspended: "Suspenso",
+  canceled: "Cancelado",
+  export_only: "Somente exportação",
+};
+
+function costLabel(micros: number): string {
+  return (micros / 1_000_000).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+  });
+}
 
 async function responseError(response: Response): Promise<string> {
   try {
@@ -262,7 +315,13 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
   const [currentPlan, setCurrentPlan] = useState("trial");
-  const [aiUsage, setAiUsage] = useState<{ used: number; limit: number } | null>(null);
+  const [aiUsage, setAiUsage] = useState<{ used: number; limit: number | null } | null>(null);
+  const [isSuper, setIsSuper] = useState(false);
+  const [accountLoaded, setAccountLoaded] = useState(false);
+  const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminError, setAdminError] = useState("");
+  const [adminVersion, setAdminVersion] = useState(0);
   const [deleteConfirmation, setDeleteConfirmation] = useState("");
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [accountError, setAccountError] = useState("");
@@ -285,7 +344,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
   const readiness = [identityReady, knowledgeReady, behaviorReady, testReady, whatsappReady].filter(Boolean).length * 20;
   const nextStep = !identityReady ? 0 : !knowledgeReady ? 1 : !behaviorReady ? 2 : !testReady ? 3 : 4;
   const nextAction = ["Conte sobre seu negócio", "Adicione uma fonte de conhecimento", "Revise a qualificação", "Teste uma conversa", "Conecte o WhatsApp oficial"][nextStep];
-  const aiUsageRatio = aiUsage ? aiUsage.used / aiUsage.limit : 0;
+  const aiUsageRatio = aiUsage?.limit ? aiUsage.used / aiUsage.limit : 0;
   const aiUsageState = aiUsageRatio >= 1 ? "paused" : aiUsageRatio >= 0.8 ? "warning" : "normal";
 
   useEffect(() => {
@@ -297,7 +356,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
         return null;
       }
       if (!meResponse.ok) throw new Error(await responseError(meResponse));
-      const me = (await meResponse.json()) as { agent: { name: string; companyName: string; businessDescription: string; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null }; whatsapp: { status?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number } } };
+      const me = (await meResponse.json()) as { user: { isSuper: boolean }; access: { tier: "super" | "customer"; unlimited: boolean }; agent: { name: string; companyName: string; businessDescription: string; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null }; whatsapp: { status?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } } };
       const knowledgeResponse = await fetch("/api/agent/knowledge", { signal: controller.signal, credentials: "include" });
       if (!knowledgeResponse.ok) throw new Error(await responseError(knowledgeResponse));
       const knowledge = (await knowledgeResponse.json()) as { files: ApiKnowledgeFile[] };
@@ -311,16 +370,51 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
       setSources(knowledge.files.map((file) => ({ id: file.id, fileId: file.fileId, name: file.name, status: file.status === "ready" ? "ready" : file.status === "failed" ? "error" : "indexing" })));
       setWhatsappState(payload.me.whatsapp?.status === "connected" ? "connected" : "idle");
       setCurrentPlan(payload.me.workspace.planCode ?? "trial");
+      setIsSuper(payload.me.user.isSuper && payload.me.access.tier === "super" && payload.me.access.unlimited);
       setAiUsage({
         used: Math.max(0, Math.trunc(payload.me.usage.usedReplies ?? payload.me.usage.aiReplies + payload.me.usage.testReplies)),
-        limit: Math.max(1, Math.trunc(payload.me.usage.limits.aiReplies)),
+        limit: payload.me.usage.limits.aiReplies === null
+          ? null
+          : Math.max(1, Math.trunc(payload.me.usage.limits.aiReplies)),
       });
     }).catch((error: unknown) => {
       if (error instanceof DOMException && error.name === "AbortError") return;
       setAgentError(error instanceof Error ? error.message : "Não foi possível carregar seu agente.");
+    }).finally(() => {
+      if (!controller.signal.aborted) setAccountLoaded(true);
     });
     return () => controller.abort();
   }, [initialView]);
+
+  useEffect(() => {
+    if (view !== "admin" || !accountLoaded) return;
+    if (!isSuper) return;
+    const controller = new AbortController();
+    Promise.resolve().then(() => {
+      setAdminLoading(true);
+      setAdminError("");
+      return fetch("/api/admin/overview", { signal: controller.signal, credentials: "include" });
+    }).then(async (response) => {
+      if (response.status === 401) {
+        window.location.assign("/login");
+        return null;
+      }
+      if (response.status === 403) {
+        window.location.assign("/app");
+        return null;
+      }
+      if (!response.ok) throw new Error(await responseError(response));
+      return response.json() as Promise<AdminOverview>;
+    }).then((payload) => {
+      if (payload) setAdminOverview(payload);
+    }).catch((error: unknown) => {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      setAdminError(error instanceof Error ? error.message : "Não foi possível carregar a visão administrativa.");
+    }).finally(() => {
+      if (!controller.signal.aborted) setAdminLoading(false);
+    });
+    return () => controller.abort();
+  }, [view, accountLoaded, isSuper, adminVersion]);
 
   useEffect(() => {
     if (view !== "inbox") return;
@@ -774,7 +868,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
     }
   }
 
-  if (view === "dashboard" || view === "inbox" || view === "settings") {
+  if (view === "dashboard" || view === "inbox" || view === "settings" || view === "admin") {
     return (
       <main className="app-shell">
         <aside className="sidebar">
@@ -794,6 +888,9 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
             <button className={`side-link ${view === "settings" ? "side-link-active" : ""}`} type="button" onClick={() => setView("settings")}>
               <span aria-hidden="true">⚙</span> Ajustes
             </button>
+            {isSuper ? <button className={`side-link ${view === "admin" ? "side-link-active" : ""}`} type="button" onClick={() => window.location.assign("/app/admin")}>
+              <span aria-hidden="true">◇</span> Admin
+            </button> : null}
           </nav>
           <div className="sidebar-later">
             <span className="eyebrow">WhatsApp oficial</span>
@@ -803,14 +900,58 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
           </div>
           <div className="account-chip">
             <span className="avatar">U</span>
-            <span><strong>Sua conta</strong><small>{draft.company || "Seu negócio"}</small></span>
+            <span><strong>{isSuper ? "Conta super" : "Sua conta"}</strong><small>{draft.company || "Seu negócio"}</small></span>
             <button className="logout-button" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair"}</button>
           </div>
         </aside>
 
         <section className="dashboard-main">
           {agentError ? <p className="inline-error dashboard-error" role="alert">{agentError}</p> : null}
-          {view === "inbox" ? (
+          {view === "admin" ? (
+            <>
+              <header className="dashboard-header">
+                <div>
+                  <span className="eyebrow">Administração</span>
+                  <h1>Visão operacional</h1>
+                  <p>Indicadores agregados e workspaces recentes, sem conteúdo de conversas ou credenciais.</p>
+                </div>
+                <button className="button button-secondary" type="button" disabled={adminLoading || !isSuper} onClick={() => setAdminVersion((version) => version + 1)}>
+                  {adminLoading ? "Atualizando…" : "Atualizar"}
+                </button>
+              </header>
+              {!accountLoaded ? <p className="admin-loading" role="status">Validando acesso…</p> : null}
+              {accountLoaded && !isSuper ? <p className="inline-error" role="alert">Acesso administrativo restrito.</p> : null}
+              {adminError ? <p className="inline-error" role="alert">{adminError}</p> : null}
+              {adminOverview ? <>
+                <section className="admin-kpi-grid" aria-label={`Indicadores de ${adminOverview.month}`}>
+                  <article><span>Usuários</span><strong>{adminOverview.totals.users.toLocaleString("pt-BR")}</strong></article>
+                  <article><span>Workspaces</span><strong>{adminOverview.totals.workspaces.toLocaleString("pt-BR")}</strong><small>{adminOverview.totals.activeWorkspaces.toLocaleString("pt-BR")} ativos</small></article>
+                  <article><span>WhatsApps conectados</span><strong>{adminOverview.totals.connectedWhatsapps.toLocaleString("pt-BR")}</strong></article>
+                  <article><span>Respostas no mês</span><strong>{adminOverview.totals.responses.toLocaleString("pt-BR")}</strong></article>
+                  <article><span>Mensagens Meta</span><strong>{adminOverview.totals.metaMessages.toLocaleString("pt-BR")}</strong></article>
+                  <article><span>Custo OpenAI</span><strong>{costLabel(adminOverview.totals.costMicrosUsd)}</strong></article>
+                </section>
+                <section className="admin-workspaces-card">
+                  <header><div><span className="eyebrow">Workspaces recentes</span><h2>Contas da Umi</h2></div><small>Mês {adminOverview.month.split("-").reverse().join("/")} · até 100 contas</small></header>
+                  {adminOverview.workspaces.length ? <div className="admin-table-wrap">
+                    <table className="admin-table">
+                      <caption className="sr-only">Até 100 workspaces mais recentes e seu uso mensal agregado</caption>
+                      <thead><tr><th>Workspace</th><th>Proprietário</th><th>Plano</th><th>Status</th><th>WhatsApp</th><th>Uso mensal</th><th>Custo</th></tr></thead>
+                      <tbody>{adminOverview.workspaces.map((workspace) => <tr key={workspace.id}>
+                        <td data-label="Workspace"><span><strong>{workspace.name}</strong><small>Criado em {new Date(workspace.createdAt).toLocaleDateString("pt-BR")}</small></span></td>
+                        <td data-label="Proprietário"><span><strong>{workspace.ownerName}</strong><small>{workspace.ownerEmail}</small>{workspace.isSuper ? <em>Super</em> : null}</span></td>
+                        <td data-label="Plano"><span>{planNames[workspace.planCode] ?? workspace.planCode}</span></td>
+                        <td data-label="Status"><span className={`admin-status admin-status-${workspace.status}`}>{workspaceStatusNames[workspace.status] ?? workspace.status}</span></td>
+                        <td data-label="WhatsApp"><span>{workspace.whatsappStatus === "connected" ? "Conectado" : workspace.whatsappStatus === "pending" ? "Pendente" : "Não conectado"}</span></td>
+                        <td data-label="Uso mensal"><span><strong>{workspace.responses.toLocaleString("pt-BR")} respostas</strong><small>{workspace.metaMessages.toLocaleString("pt-BR")} mensagens Meta</small></span></td>
+                        <td data-label="Custo"><span>{costLabel(workspace.costMicrosUsd)}</span></td>
+                      </tr>)}</tbody>
+                    </table>
+                  </div> : <div className="empty-state"><span aria-hidden="true">◇</span><h2>Nenhum workspace ainda</h2><p>Os novos cadastros aparecerão aqui.</p></div>}
+                </section>
+              </> : adminLoading ? <p className="admin-loading" role="status">Carregando indicadores…</p> : null}
+            </>
+          ) : view === "inbox" ? (
             <>
               <header className="dashboard-header">
                 <div>
@@ -850,14 +991,17 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
           ) : view === "settings" ? (
             <>
               <header className="dashboard-header">
-                <div><span className="eyebrow">Ajustes</span><h1>Conexão e plano</h1><p>Conecte o canal oficial e escolha a franquia adequada ao seu atendimento.</p></div><button className="button button-secondary" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair da conta"}</button>
+                <div><span className="eyebrow">Ajustes</span><h1>{isSuper ? "Conexão e acesso" : "Conexão e plano"}</h1><p>{isSuper ? "Gerencie as integrações e acesse a visão operacional da Umi." : "Conecte o canal oficial e escolha a franquia adequada ao seu atendimento."}</p></div><button className="button button-secondary" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair da conta"}</button>
               </header>
               {logoutError ? <p className="inline-error" role="alert">{logoutError}</p> : null}
               <div className="settings-grid">
                 <section className="settings-card">
                   <span className="eyebrow">WhatsApp</span><h2>{whatsappReady ? "Número conectado" : "Conexão pendente"}</h2><p>{whatsappReady ? "Acompanhe novas mensagens pela inbox." : "Use o fluxo seguro da Meta para escolher uma conta e um número elegíveis."}</p><button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>{whatsappReady ? "Ver configuração" : "Conectar WhatsApp"}</button>{whatsappReady ? <button className="button button-secondary" type="button" onClick={() => void disconnectWhatsapp()}>Desconectar</button> : null}{whatsappError ? <p className="inline-error" role="alert">{whatsappError}</p> : null}
                 </section>
-                <section className="settings-card">
+                {isSuper ? <section className="settings-card super-access-card">
+                  <span className="eyebrow">Acesso super</span><h2>Features liberadas</h2><p>Sem franquia comercial de respostas ou conhecimento. Limites técnicos, segurança e custos reais continuam sendo registrados.</p>
+                  <button className="button button-primary" type="button" onClick={() => window.location.assign("/app/admin")}>Abrir área administrativa</button>
+                </section> : <section className="settings-card">
                   <span className="eyebrow">Assinatura Umi</span><h2>Escolha seu plano</h2><p>Plano atual: <strong>{currentPlan === "trial" ? "Teste grátis" : currentPlan === "essential" ? "Essencial" : currentPlan === "pro" ? "Pro" : "Escala"}</strong>. O checkout é hospedado pelo Asaas; a Umi não recebe dados do seu cartão.</p>
                   <div className="billing-period" aria-label="Período de cobrança"><button className={billingPeriod === "monthly" ? "active" : ""} type="button" onClick={() => setBillingPeriod("monthly")}>Mensal</button><button className={billingPeriod === "annual" ? "active" : ""} type="button" onClick={() => setBillingPeriod("annual")}>Anual · 2 meses grátis</button></div>
                   <div className="billing-options">
@@ -867,12 +1011,12 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                   {billingMessage ? <p className="success-message" role="status">{billingMessage}</p> : null}
                   <small className="settings-disclaimer">{billingPeriod === "annual" ? "Plano anual antecipado por Pix ou cartão. " : "Plano mensal por cartão. "}A confirmação ocorre somente após o webhook do Asaas. Tarifas da Meta são separadas.</small>
                   {currentPlan !== "trial" ? <button className="text-button cancel-plan" type="button" disabled={cancelingBilling} onClick={() => void cancelBilling()}>{cancelingBilling ? "Cancelando…" : "Cancelar assinatura"}</button> : null}
-                </section>
+                </section>}
                 <section className="settings-card settings-data">
-                  <span className="eyebrow">Seus dados</span><h2>Exportar ou excluir</h2><p>Baixe uma cópia da conta antes de excluir. A exclusão remove a conta e inicia a limpeza dos recursos associados.</p>
+                  <span className="eyebrow">Seus dados</span><h2>{isSuper ? "Exportar dados" : "Exportar ou excluir"}</h2><p>{isSuper ? "A exportação continua disponível. A conta super é protegida contra exclusão." : "Baixe uma cópia da conta antes de excluir. A exclusão remove a conta e inicia a limpeza dos recursos associados."}</p>
                   <button className="button button-secondary" type="button" onClick={() => window.location.assign("/api/account/export")}>Exportar meus dados</button>
-                  <label className="field"><span>Para excluir, digite EXCLUIR</span><input value={deleteConfirmation} onChange={(event) => setDeleteConfirmation(event.target.value)} autoComplete="off" /></label>
-                  <button className="button danger-button" type="button" disabled={deleteConfirmation !== "EXCLUIR" || deletingAccount} onClick={() => void deleteAccount()}>{deletingAccount ? "Excluindo…" : "Excluir conta definitivamente"}</button>
+                  {isSuper ? <p className="protected-note" role="note">Proteção ativa: esta conta não pode ser excluída pelo painel nem pela API.</p> : <><label className="field"><span>Para excluir, digite EXCLUIR</span><input value={deleteConfirmation} onChange={(event) => setDeleteConfirmation(event.target.value)} autoComplete="off" /></label>
+                  <button className="button danger-button" type="button" disabled={deleteConfirmation !== "EXCLUIR" || deletingAccount} onClick={() => void deleteAccount()}>{deletingAccount ? "Excluindo…" : "Excluir conta definitivamente"}</button></>}
                   {accountError ? <p className="inline-error" role="alert">{accountError}</p> : null}
                 </section>
               </div>
@@ -945,13 +1089,13 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
             <article className={`usage-card usage-card-${aiUsageState}`} aria-live="polite">
               <div className="usage-card-heading">
                 <div>
-                  <span className="eyebrow">Franquia mensal</span>
-                  <h2>{aiUsage ? `${aiUsage.used.toLocaleString("pt-BR")} de ${aiUsage.limit.toLocaleString("pt-BR")} respostas` : "Carregando uso…"}</h2>
+                  <span className="eyebrow">{isSuper ? "Uso mensal" : "Franquia mensal"}</span>
+                  <h2>{aiUsage ? isSuper ? `${aiUsage.used.toLocaleString("pt-BR")} respostas este mês` : `${aiUsage.used.toLocaleString("pt-BR")} de ${(aiUsage.limit ?? 0).toLocaleString("pt-BR")} respostas` : "Carregando uso…"}</h2>
                 </div>
-                {aiUsageState === "warning" ? <strong>{Math.floor(aiUsageRatio * 100)}% da franquia</strong> : aiUsageState === "paused" ? <strong>Agente pausado</strong> : null}
+                {isSuper ? <strong>Sem franquia</strong> : aiUsageState === "warning" ? <strong>{Math.floor(aiUsageRatio * 100)}% da franquia</strong> : aiUsageState === "paused" ? <strong>Agente pausado</strong> : null}
               </div>
-              {aiUsage ? <>
-                <div className="usage-track" role="progressbar" aria-label="Respostas de IA usadas no mês" aria-valuemin={0} aria-valuemax={aiUsage.limit} aria-valuenow={Math.min(aiUsage.used, aiUsage.limit)}><span style={{ width: `${Math.min(aiUsageRatio * 100, 100)}%` }} /></div>
+              {aiUsage ? isSuper ? <p>O acesso comercial é ilimitado; tokens, buscas em arquivos e custos continuam contabilizados.</p> : <>
+                <div className="usage-track" role="progressbar" aria-label="Respostas de IA usadas no mês" aria-valuemin={0} aria-valuemax={aiUsage.limit ?? 0} aria-valuenow={Math.min(aiUsage.used, aiUsage.limit ?? 0)}><span style={{ width: `${Math.min(aiUsageRatio * 100, 100)}%` }} /></div>
                 <p>{aiUsageState === "paused" ? "A franquia foi atingida. Novas respostas automáticas estão pausadas e as conversas seguem para atendimento humano." : aiUsageState === "warning" ? "Você chegou a 80% da franquia. Faça upgrade antes do limite para manter as respostas automáticas." : "A contagem reinicia no próximo ciclo. Não há cobrança automática por excedente."}</p>
               </> : <p>Consultando a franquia vigente do seu plano.</p>}
             </article>
@@ -975,7 +1119,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
           <button className={view === "dashboard" ? "active" : ""} type="button" onClick={openDashboard}><span aria-hidden="true">⌂</span>Início</button>
           <button className={view === "inbox" ? "active" : ""} type="button" onClick={() => setView("inbox")}><span aria-hidden="true">▣</span>Conversas</button>
           <button type="button" onClick={() => { setStep(0); setView("wizard"); }}><span aria-hidden="true">◎</span>Agente</button>
-          <button className={view === "settings" ? "active" : ""} type="button" onClick={() => setView("settings")}><span aria-hidden="true">⚙</span>Ajustes</button>
+          <button className={view === "settings" || view === "admin" ? "active" : ""} type="button" onClick={() => setView("settings")}><span aria-hidden="true">⚙</span>Ajustes</button>
         </nav>
       </main>
     );
