@@ -2947,12 +2947,10 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
       await automaticHandoff(db, event.workspaceId!, row.conversation_id, "empty_agent_reply", event.entityId);
       return;
     }
-    const asAudio = row.message_type === "audio"
-      || explicitlyRequestsAudio(row.body)
-      || result.decision.replyAsAudio;
-    const sent = asAudio
-      ? await sendAudioReply(db, env, event, row, replyText)
-      : await sendWhatsAppReply(db, env, event, row, replyText);
+    // ponytail: audio replies disabled — Meta media send postponed. Always text for now.
+    // Re-enable: restore the asAudio ternary below (message_type === "audio"
+    //   || explicitlyRequestsAudio(row.body) || result.decision.replyAsAudio).
+    const sent = await sendWhatsAppReply(db, env, event, row, replyText);
     if (sent) await sendCatalogReplies(db, env, event, row, products);
   }
 }
