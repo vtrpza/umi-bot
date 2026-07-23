@@ -1259,43 +1259,56 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
     }
   }
 
+  const appSidebar = (
+    <aside className="sidebar">
+      <button className="brand-button" type="button" onClick={() => window.location.assign("/")}>
+        <Brand />
+      </button>
+      <nav className="side-nav" aria-label="Navegação do produto">
+        <button className={`side-link ${view === "dashboard" ? "side-link-active" : ""}`} type="button" onClick={openDashboard}>
+          <span aria-hidden="true">⌂</span> Visão geral
+        </button>
+        <button className={`side-link ${view === "inbox" ? "side-link-active" : ""}`} type="button" onClick={() => setView("inbox")}>
+          <span aria-hidden="true">▣</span> Conversas
+        </button>
+        <button className={`side-link ${view === "wizard" ? "side-link-active" : ""}`} type="button" onClick={() => window.location.assign("/app/agente")}>
+          <span aria-hidden="true">◎</span> Meu agente
+        </button>
+        <button className={`side-link ${view === "settings" ? "side-link-active" : ""}`} type="button" onClick={() => setView("settings")}>
+          <span aria-hidden="true">⚙</span> Ajustes
+        </button>
+        {isSuper ? <button className={`side-link ${view === "admin" ? "side-link-active" : ""}`} type="button" onClick={() => window.location.assign("/app/admin")}>
+          <span aria-hidden="true">◇</span> Admin
+        </button> : null}
+      </nav>
+      <div className="sidebar-later">
+        <span className="eyebrow">WhatsApp</span>
+        <strong>{whatsappState === "connected" ? "Conectado" : "Conexão pendente"}</strong>
+        <p>{whatsappState === "connected" ? "Seu agente já pode receber conversas." : "Conecte um número elegível para iniciar o teste."}</p>
+        <button className="text-button" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Configurar →</button>
+      </div>
+      <div className="account-chip">
+        <span className="avatar">U</span>
+        <span><strong>{isSuper ? "Conta super" : "Sua conta"}</strong><small>{draft.company || "Seu negócio"}</small></span>
+        <button className="logout-button" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair"}</button>
+      </div>
+    </aside>
+  );
+
+  const bottomNav = (
+    <nav className="bottom-nav" aria-label="Navegação mobile">
+      <button className={view === "dashboard" ? "active" : ""} type="button" onClick={openDashboard}><span aria-hidden="true">⌂</span>Início</button>
+      <button className={view === "inbox" ? "active" : ""} type="button" onClick={() => setView("inbox")}><span aria-hidden="true">▣</span>Conversas</button>
+      <button className={view === "wizard" ? "active" : ""} type="button" onClick={() => window.location.assign("/app/agente")}><span aria-hidden="true">◎</span>Agente</button>
+      <button className={view === "settings" || view === "admin" ? "active" : ""} type="button" onClick={() => setView("settings")}><span aria-hidden="true">⚙</span>Ajustes</button>
+    </nav>
+  );
+
   if (view === "dashboard" || view === "inbox" || view === "settings" || view === "admin") {
     return (
       <main className="app-shell">
         <Toaster />
-        <aside className="sidebar">
-          <button className="brand-button" type="button" onClick={() => window.location.assign("/")}>
-            <Brand />
-          </button>
-          <nav className="side-nav" aria-label="Navegação do produto">
-            <button className={`side-link ${view === "dashboard" ? "side-link-active" : ""}`} type="button" onClick={openDashboard}>
-              <span aria-hidden="true">⌂</span> Visão geral
-            </button>
-            <button className={`side-link ${view === "inbox" ? "side-link-active" : ""}`} type="button" onClick={() => setView("inbox")}>
-              <span aria-hidden="true">▣</span> Conversas
-            </button>
-            <button className="side-link" type="button" onClick={() => window.location.assign("/app/agente")}>
-              <span aria-hidden="true">◎</span> Meu agente
-            </button>
-            <button className={`side-link ${view === "settings" ? "side-link-active" : ""}`} type="button" onClick={() => setView("settings")}>
-              <span aria-hidden="true">⚙</span> Ajustes
-            </button>
-            {isSuper ? <button className={`side-link ${view === "admin" ? "side-link-active" : ""}`} type="button" onClick={() => window.location.assign("/app/admin")}>
-              <span aria-hidden="true">◇</span> Admin
-            </button> : null}
-          </nav>
-          <div className="sidebar-later">
-            <span className="eyebrow">WhatsApp</span>
-            <strong>{whatsappState === "connected" ? "Conectado" : "Conexão pendente"}</strong>
-            <p>{whatsappState === "connected" ? "Seu agente já pode receber conversas." : "Conecte um número elegível para iniciar o teste."}</p>
-            <button className="text-button" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Configurar →</button>
-          </div>
-          <div className="account-chip">
-            <span className="avatar">U</span>
-            <span><strong>{isSuper ? "Conta super" : "Sua conta"}</strong><small>{draft.company || "Seu negócio"}</small></span>
-            <button className="logout-button" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair"}</button>
-          </div>
-        </aside>
+        {appSidebar}
 
         <section className="dashboard-main">
           {agentError ? <p className="inline-error dashboard-error" role="alert">{agentError}</p> : null}
@@ -1633,53 +1646,72 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
             </>
           )}
         </section>
-        <nav className="bottom-nav" aria-label="Navegação mobile">
-          <button className={view === "dashboard" ? "active" : ""} type="button" onClick={openDashboard}><span aria-hidden="true">⌂</span>Início</button>
-          <button className={view === "inbox" ? "active" : ""} type="button" onClick={() => setView("inbox")}><span aria-hidden="true">▣</span>Conversas</button>
-          <button type="button" onClick={() => window.location.assign("/app/agente")}><span aria-hidden="true">◎</span>Agente</button>
-          <button className={view === "settings" || view === "admin" ? "active" : ""} type="button" onClick={() => setView("settings")}><span aria-hidden="true">⚙</span>Ajustes</button>
-        </nav>
+        {bottomNav}
       </main>
     );
   }
 
   if (view === "wizard") {
+    const inAppShell = mode === "edit";
     return (
-      <main className="wizard-shell">
+      <main className={inAppShell ? "app-shell" : "wizard-shell"}>
         <Toaster />
-        <aside className="wizard-aside">
-          <button className="brand-button" type="button" onClick={() => setView("landing")}>
-            <Brand />
-          </button>
-          <div className="wizard-intro">
-            <span className="eyebrow">{mode === "onboarding" ? "Novo agente" : "Meu agente"}</span>
-            <h1>Vamos criar alguém que atende como você.</h1>
-            <p>Cinco passos, sem código. Você pode ajustar tudo antes de conectar.</p>
-          </div>
-          <ol className="wizard-steps">
-            {steps.map((label, index) => (
-              <li key={label} className={index === step ? "current" : index < step ? "done" : ""}>
-                <button type="button" onClick={() => setStep(index)} aria-current={index === step ? "step" : undefined}>
-                  <span>{index < step ? "✓" : index + 1}</span>
-                  <div><strong>{label}</strong><small>{index === 0 ? "Quem é o agente" : index === 1 ? "O que ele sabe e vende" : index === 2 ? "Como qualifica e transfere" : index === 3 ? "Converse antes de publicar" : "Conecte o número de atendimento"}</small></div>
-                </button>
-              </li>
-            ))}
-          </ol>
-          <div className="wizard-aside-note">
-            <span aria-hidden="true">✦</span>
-            <p><strong>Você está no controle.</strong> O agente só usa as fontes, produtos e ações que você aprovar.</p>
-          </div>
-        </aside>
+        {inAppShell ? appSidebar : (
+          <aside className="wizard-aside">
+            <button className="brand-button" type="button" onClick={() => setView("landing")}>
+              <Brand />
+            </button>
+            <div className="wizard-intro">
+              <span className="eyebrow">Novo agente</span>
+              <h1>Vamos criar alguém que atende como você.</h1>
+              <p>Cinco passos, sem código. Você pode ajustar tudo antes de conectar.</p>
+            </div>
+            <ol className="wizard-steps">
+              {steps.map((label, index) => (
+                <li key={label} className={index === step ? "current" : index < step ? "done" : ""}>
+                  <button type="button" onClick={() => setStep(index)} aria-current={index === step ? "step" : undefined}>
+                    <span>{index < step ? "✓" : index + 1}</span>
+                    <div><strong>{label}</strong><small>{index === 0 ? "Quem é o agente" : index === 1 ? "O que ele sabe e vende" : index === 2 ? "Como qualifica e transfere" : index === 3 ? "Converse antes de publicar" : "Conecte o número de atendimento"}</small></div>
+                  </button>
+                </li>
+              ))}
+            </ol>
+            <div className="wizard-aside-note">
+              <span aria-hidden="true">✦</span>
+              <p><strong>Você está no controle.</strong> O agente só usa as fontes, produtos e ações que você aprovar.</p>
+            </div>
+          </aside>
+        )}
 
-        <section className="wizard-main">
-          <header className="wizard-topbar">
-            <button className="back-link" type="button" onClick={exitWizard}>← Voltar ao painel</button>
-            <span>Etapa {step + 1} de {steps.length}</span>
-          </header>
-          <div className="mobile-progress" aria-label={`Etapa ${step + 1} de ${steps.length}`}>
-            <span style={{ width: progress }} />
-          </div>
+        <section className={inAppShell ? "dashboard-main agent-editor" : "wizard-main"}>
+          {inAppShell ? (
+            <>
+              <header className="editor-header">
+                <div>
+                  <span className="eyebrow">Meu agente</span>
+                  <h1>{draft.name || "Seu agente"}</h1>
+                </div>
+                <button className="back-link" type="button" onClick={exitWizard}>← Voltar ao painel</button>
+              </header>
+              <nav className="step-tabs" aria-label="Etapas do agente">
+                {steps.map((label, index) => (
+                  <button key={label} type="button" className={`step-tab ${index === step ? "active" : index < step ? "done" : ""}`} onClick={() => setStep(index)} aria-current={index === step ? "step" : undefined}>
+                    <span>{index < step ? "✓" : index + 1}</span> {label}
+                  </button>
+                ))}
+              </nav>
+            </>
+          ) : (
+            <>
+              <header className="wizard-topbar">
+                <button className="back-link" type="button" onClick={exitWizard}>← Voltar ao painel</button>
+                <span>Etapa {step + 1} de {steps.length}</span>
+              </header>
+              <div className="mobile-progress" aria-label={`Etapa ${step + 1} de ${steps.length}`}>
+                <span style={{ width: progress }} />
+              </div>
+            </>
+          )}
 
           <div className={`wizard-content ${step === 3 ? "wizard-content-wide" : ""}`}>
             {step === 0 && (
@@ -1904,6 +1936,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
             )}
           </footer>
         </section>
+        {inAppShell ? bottomNav : null}
       </main>
     );
   }

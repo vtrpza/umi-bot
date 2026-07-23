@@ -3711,6 +3711,70 @@ h3 {
   font-size: 10px;
 }
 
+.agent-editor {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  width: min(1030px, calc(100% - 72px));
+  margin: 0 auto;
+  padding: 0;
+}
+.agent-editor .wizard-content {
+  margin: 0 auto;
+  padding: 28px 0 32px;
+}
+.editor-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid #e7e9e3;
+  padding: 34px 0 18px;
+}
+.editor-header h1 {
+  margin: 4px 0 0;
+}
+.step-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 14px 0 4px;
+  border-bottom: 1px solid #e7e9e3;
+}
+.step-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid #dce1da;
+  border-radius: 999px;
+  padding: 6px 12px;
+  background: var(--paper);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.step-tab > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #e7e9e3;
+  color: var(--muted);
+  font-size: 10px;
+}
+.step-tab.active {
+  border-color: var(--teal);
+  color: var(--teal);
+}
+.step-tab.active > span,
+.step-tab.done > span {
+  background: var(--teal);
+  color: var(--white);
+}
+
 /* Public content pages */
 
 .public-site,
