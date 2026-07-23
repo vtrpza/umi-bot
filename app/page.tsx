@@ -1,6 +1,6 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, Fragment, KeyboardEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { toast, Toaster } from "./_components/toast";
@@ -49,6 +49,8 @@ type Conversation = {
   id: string;
   contactName: string | null;
   lastMessage: string | null;
+  lastMessageAt?: number | null;
+  updatedAt?: number | null;
   mode: "bot" | "human" | "closed";
   optedOutAt?: number | null;
 };
@@ -62,6 +64,7 @@ type ConversationMessage = {
   mediaType?: string | null;
   status: string;
   createdAt: number;
+  providerTimestamp?: number | null;
 };
 
 type CatalogProduct = {
@@ -315,6 +318,49 @@ function maskBrPhone(value: string) {
   return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
 }
 
+type ConversationStatusTone = "teal" | "amber" | "gray" | "red";
+
+function conversationStatus(mode: Conversation["mode"], optedOutAt?: number | null): { label: string; tone: ConversationStatusTone } {
+  if (optedOutAt) return { label: "Opt-out", tone: "red" };
+  if (mode === "human") return { label: "Com você", tone: "amber" };
+  if (mode === "closed") return { label: "Encerrada", tone: "gray" };
+  return { label: "Com a Umi", tone: "teal" };
+}
+
+function relativeTime(ms?: number | null): string {
+  if (!ms) return "";
+  const date = new Date(ms);
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return "ontem";
+  const diffDays = Math.floor((now.getTime() - date.getTime()) / 86_400_000);
+  if (diffDays < 7) return date.toLocaleDateString("pt-BR", { weekday: "short" });
+  return date.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
+}
+
+function clockTime(ms?: number | null): string {
+  if (!ms) return "";
+  return new Date(ms).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+}
+
+function daySeparator(ms: number): string {
+  const date = new Date(ms);
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) return "Hoje";
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) return "Ontem";
+  return date.toLocaleDateString("pt-BR", { day: "2-digit", month: "long" });
+}
+
+function isSameDay(a: number, b: number): boolean {
+  return new Date(a).toDateString() === new Date(b).toDateString();
+}
+
 export function UmiExperience({ initialView = "landing", initialStep = 0 }: HomeProps) {
   const [view, setView] = useState<View>(initialView);
   const [step, setStep] = useState(initialStep);
@@ -372,6 +418,10 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
   const [humanReply, setHumanReply] = useState("");
   const humanReplyKey = useRef<{ conversationId: string; text: string; key: string } | null>(null);
   const [sendingReply, setSendingReply] = useState(false);
+  const [inboxSearch, setInboxSearch] = useState("");
+  const [inboxFilter, setInboxFilter] = useState<"all" | "bot" | "human" | "closed">("all");
+  const threadAnchorRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const [checkoutLoading, setCheckoutLoading] = useState("");
   const [checkoutError, setCheckoutError] = useState("");
   const [billingPeriod, setBillingPeriod] = useState<"monthly" | "annual">("monthly");
@@ -412,6 +462,31 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
   const nextAction = ["Conte sobre seu negócio", "Adicione uma fonte ou produto", "Revise a qualificação", "Teste uma conversa", "Conecte o WhatsApp"][nextStep];
   const aiUsageRatio = aiUsage?.limit ? aiUsage.used / aiUsage.limit : 0;
   const aiUsageState = aiUsageRatio >= 1 ? "paused" : aiUsageRatio >= 0.8 ? "warning" : "normal";
+
+  const conversationCounts = useMemo(() => ({
+    all: conversations.length,
+    bot: conversations.filter((c) => c.mode === "bot").length,
+    human: conversations.filter((c) => c.mode === "human").length,
+    closed: conversations.filter((c) => c.mode === "closed").length,
+  }), [conversations]);
+
+  const filteredConversations = useMemo(() => {
+    const query = inboxSearch.trim().toLowerCase();
+    return conversations.filter((conversation) => {
+      if (inboxFilter !== "all" && conversation.mode !== inboxFilter) return false;
+      if (!query) return true;
+      return (conversation.contactName ?? "").toLowerCase().includes(query)
+        || (conversation.lastMessage ?? "").toLowerCase().includes(query);
+    });
+  }, [conversations, inboxSearch, inboxFilter]);
+
+  useEffect(() => {
+    if (!selectedConversation) return;
+    threadAnchorRef.current?.scrollIntoView({ block: "end" });
+    if (selectedConversation.mode === "human" && !selectedConversation.optedOutAt) {
+      window.requestAnimationFrame(() => composerRef.current?.focus());
+    }
+  }, [selectedConversation, conversationMessages.length]);
 
   useEffect(() => {
     if (initialView === "landing") return;
@@ -884,6 +959,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
       const mode = action === "resume" ? "bot" : action === "close" ? "closed" : "human";
       setConversations((current) => current.map((item) => item.id === conversation.id ? { ...item, mode } : item));
       setSelectedConversation((current) => current?.id === conversation.id ? { ...current, mode } : current);
+      toast.success(action === "handoff" ? "Conversa assumida por você." : action === "resume" ? "Conversa devolvida à Umi." : "Conversa encerrada.");
     } catch (error) {
       setThreadError(error instanceof Error ? error.message : "Não foi possível alterar o atendimento.");
     } finally {
@@ -891,8 +967,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
     }
   }
 
-  async function sendHumanReply(event: FormEvent) {
-    event.preventDefault();
+  async function submitReply() {
     const text = humanReply.trim();
     if (!selectedConversation || !text || sendingReply) return;
     setSendingReply(true);
@@ -919,10 +994,31 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
         : [...current, payload.message]);
       humanReplyKey.current = null;
       setHumanReply("");
+      if (composerRef.current) composerRef.current.style.height = "auto";
     } catch (error) {
       setThreadError(error instanceof Error ? error.message : "Não foi possível enviar a mensagem.");
     } finally {
       setSendingReply(false);
+    }
+  }
+
+  function sendHumanReply(event: FormEvent) {
+    event.preventDefault();
+    void submitReply();
+  }
+
+  function autoGrow(event: ChangeEvent<HTMLTextAreaElement>) {
+    const el = event.target;
+    humanReplyKey.current = null;
+    setHumanReply(el.value);
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  }
+
+  function replyKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void submitReply();
     }
   }
 
@@ -1249,44 +1345,145 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                   <h1>Inbox do WhatsApp</h1>
                   <p>Assuma uma conversa ou devolva o atendimento para {draft.name || "seu agente"}.</p>
                 </div>
-                <button className="button button-secondary" type="button" onClick={() => selectedConversation ? setSelectedConversation(null) : setInboxVersion((version) => version + 1)}>
-                  {selectedConversation ? "← Todas as conversas" : "Atualizar"}
-                </button>
+                <button className="button button-secondary" type="button" onClick={() => setInboxVersion((version) => version + 1)}>Atualizar</button>
               </header>
-              <section className={`inbox-panel ${selectedConversation ? "inbox-thread-open" : ""}`} aria-live="polite">
-                {selectedConversation ? (
-                  <div className="conversation-thread">
-                    <header><div><span className="avatar">{(selectedConversation.contactName || "Contato").slice(0, 2).toUpperCase()}</span><span><strong>{selectedConversation.contactName || "Contato do WhatsApp"}</strong><small>{selectedConversation.optedOutAt ? "Contato solicitou opt-out" : selectedConversation.mode === "human" ? "Atendimento humano" : selectedConversation.mode === "closed" ? "Conversa encerrada" : `Atendido por ${draft.name || "Umi"}`}</small></span></div><div className="thread-actions">{selectedConversation.optedOutAt ? null : selectedConversation.mode === "human" ? <button type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "resume")}>Devolver à Umi</button> : <button type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "handoff")}>Assumir</button>}<button type="button" disabled={selectedConversation.mode === "closed" || conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "close")}>Encerrar</button></div></header>
-                    {threadError ? <p className="inline-error" role="alert">{threadError}</p> : null}
-                    <div className="thread-messages">{threadLoading ? <p>Carregando mensagens…</p> : conversationMessages.length ? conversationMessages.map((message) => (
-                      <div className={`thread-message thread-message-${message.direction}`} key={message.id}>
-                        {message.type === "image" ? <>
-                          {message.mediaUrl ? <Image unoptimized src={message.mediaUrl} width={480} height={480} alt="Imagem enviada na conversa" style={{ width: "100%", height: "auto", borderRadius: 10 }} /> : <p>Imagem indisponível</p>}
-                          {message.body ? <p>{message.body}</p> : null}
-                        </> : message.type === "audio" ? <>
-                          {message.mediaUrl ? <audio controls preload="metadata" src={message.mediaUrl} aria-label="Mensagem de áudio" style={{ width: "100%" }}>Seu navegador não consegue reproduzir este áudio.</audio> : <p>Áudio indisponível</p>}
-                          {message.body ? <p>{message.body}</p> : null}
-                        </> : <p>{message.body || "Conteúdo expirado"}</p>}
-                        <small>{message.status === "send_unknown" ? "Envio em confirmação" : message.status}</small>
-                      </div>
-                    )) : <p>Nenhuma mensagem disponível.</p>}</div>
-                    {selectedConversation.mode === "human" && !selectedConversation.optedOutAt ? <form className="human-reply" onSubmit={sendHumanReply}><label className="sr-only" htmlFor="human-message">Responder como pessoa</label><input id="human-message" value={humanReply} maxLength={4096} onChange={(event) => { humanReplyKey.current = null; setHumanReply(event.target.value); }} placeholder="Responder como pessoa…" /><button type="submit" disabled={!humanReply.trim() || sendingReply}>{sendingReply ? "Enviando…" : "Enviar"}</button></form> : <div className="thread-mode-note">{selectedConversation.optedOutAt ? "Novas mensagens estão bloqueadas porque o contato pediu opt-out." : selectedConversation.mode === "closed" ? "Reabra assumindo a conversa para responder." : "Assuma a conversa para responder como pessoa."}</div>}
+              <section className={`inbox-shell${selectedConversation ? " is-open" : ""}`} aria-live="polite">
+                <div className="inbox-list-pane" aria-label="Lista de conversas">
+                  <div className="inbox-list-toolbar">
+                    <div className="inbox-search">
+                      <span aria-hidden="true">⌕</span>
+                      <input type="search" value={inboxSearch} onChange={(event) => setInboxSearch(event.target.value)} placeholder="Buscar conversa" aria-label="Buscar conversa" />
+                    </div>
+                    <div className="inbox-filters" role="tablist" aria-label="Filtrar por status">
+                      {([["all", "Todas"], ["human", "Comigo"], ["bot", "Umi"], ["closed", "Encerradas"]] as const).map(([key, label]) => (
+                        <button key={key} type="button" role="tab" aria-selected={inboxFilter === key} className={`inbox-filter${inboxFilter === key ? " is-active" : ""}`} onClick={() => setInboxFilter(key)}>
+                          {label}<span className="inbox-filter-count">{conversationCounts[key]}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                ) : (
-                  <>
-                    {threadError ? <p className="inline-error" role="alert">{threadError}</p> : null}
-                    {inboxLoading && <p>Carregando conversas…</p>}
-                    {!inboxLoading && inboxError && <div className="empty-state"><span aria-hidden="true">!</span><h2>Inbox indisponível</h2><p>{inboxError}</p></div>}
-                    {!inboxLoading && !inboxError && !conversations.length && <div className="empty-state"><span aria-hidden="true">▣</span><h2>Nenhuma conversa ainda</h2><p>As conversas aparecem aqui depois que o WhatsApp estiver conectado.</p><button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Conectar WhatsApp</button></div>}
-                    {!inboxLoading && !inboxError && conversations.map((conversation) => (
-                      <article className="conversation-row" key={conversation.id}>
-                        <span className="avatar">{(conversation.contactName || "Contato").slice(0, 2).toUpperCase()}</span>
-                        <button className="conversation-open" type="button" onClick={() => void openConversation(conversation)}><strong>{conversation.contactName || "Contato do WhatsApp"}</strong><span>{conversation.lastMessage || "Sem conteúdo disponível"}</span></button>
-                        <span className="conversation-controls"><em>{conversation.optedOutAt ? "Opt-out" : conversation.mode === "human" ? "Humano" : conversation.mode === "closed" ? "Encerrada" : "Umi"}</em><button type="button" disabled={Boolean(conversation.optedOutAt) || conversationAction === conversation.id} onClick={() => void changeConversation(conversation, conversation.mode === "human" ? "resume" : "handoff")}>{conversationAction === conversation.id ? "Salvando…" : conversation.mode === "human" ? "Devolver" : "Assumir"}</button></span>
-                      </article>
-                    ))}
-                  </>
-                )}
+                  <div className="inbox-list">
+                    {inboxLoading ? (
+                      <ul className="inbox-skeleton" aria-hidden="true">
+                        {Array.from({ length: 6 }).map((_, index) => (
+                          <li key={index}><span className="inbox-skeleton-avatar" /><span className="inbox-skeleton-lines"><i /><b /></span></li>
+                        ))}
+                      </ul>
+                    ) : inboxError ? (
+                      <div className="inbox-list-empty"><span aria-hidden="true">!</span><h2>Inbox indisponível</h2><p>{inboxError}</p></div>
+                    ) : !conversations.length ? (
+                      <div className="inbox-list-empty">
+                        <span aria-hidden="true">▣</span>
+                        <h2>Nenhuma conversa ainda</h2>
+                        <p>As conversas aparecem aqui depois que o WhatsApp estiver conectado.</p>
+                        <button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Conectar WhatsApp</button>
+                      </div>
+                    ) : !filteredConversations.length ? (
+                      <div className="inbox-list-empty"><span aria-hidden="true">⌕</span><h2>Nada encontrado</h2><p>Tente outro termo ou filtro.</p></div>
+                    ) : (
+                      <ul className="conversation-list">
+                        {filteredConversations.map((conversation) => {
+                          const status = conversationStatus(conversation.mode, conversation.optedOutAt);
+                          const active = selectedConversation?.id === conversation.id;
+                          return (
+                            <li key={conversation.id}>
+                              <button type="button" className={`conversation-row${active ? " is-active" : ""}`} onClick={() => void openConversation(conversation)}>
+                                <span className="conversation-avatar">{(conversation.contactName || "Contato").slice(0, 2).toUpperCase()}</span>
+                                <span className="conversation-main">
+                                  <span className="conversation-top">
+                                    <strong>{conversation.contactName || "Contato do WhatsApp"}</strong>
+                                    <span className="conversation-time">{relativeTime(conversation.lastMessageAt ?? conversation.updatedAt)}</span>
+                                  </span>
+                                  <span className="conversation-preview">{conversation.lastMessage || "Sem conteúdo disponível"}</span>
+                                </span>
+                                <span className={`status-pill status-pill-${status.tone}`}><i className={`status-dot status-dot-${status.tone}`} />{status.label}</span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+
+                <div className="inbox-thread-pane" aria-label="Conversa selecionada">
+                  {threadError && selectedConversation ? <p className="inline-error thread-pane-error" role="alert">{threadError}</p> : null}
+                  {!selectedConversation ? (
+                    <div className="thread-placeholder"><span aria-hidden="true">▣</span><p>Selecione uma conversa para começar</p></div>
+                  ) : (
+                    <div className="conversation-thread">
+                      <header className="thread-header">
+                        <button type="button" className="thread-back" aria-label="Voltar para conversas" onClick={() => setSelectedConversation(null)}>←</button>
+                        <span className="conversation-avatar conversation-avatar-lg">{(selectedConversation.contactName || "Contato").slice(0, 2).toUpperCase()}</span>
+                        <span className="thread-identity">
+                          <strong>{selectedConversation.contactName || "Contato do WhatsApp"}</strong>
+                          <span className="thread-sub">
+                            <i className={`status-dot status-dot-${conversationStatus(selectedConversation.mode, selectedConversation.optedOutAt).tone}`} />
+                            {selectedConversation.optedOutAt ? "Contato solicitou opt-out" : selectedConversation.mode === "human" ? "Atendimento humano" : selectedConversation.mode === "closed" ? "Conversa encerrada" : `Atendido por ${draft.name || "Umi"}`}
+                          </span>
+                        </span>
+                        <span className="thread-actions">
+                          {selectedConversation.optedOutAt ? null : selectedConversation.mode === "human"
+                            ? <button className="button button-secondary" type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "resume")}>{conversationAction === selectedConversation.id ? "Salvando…" : "Devolver à Umi"}</button>
+                            : <button className="button button-primary" type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "handoff")}>{conversationAction === selectedConversation.id ? "Salvando…" : "Assumir"}</button>}
+                          <button className="button button-secondary" type="button" disabled={selectedConversation.mode === "closed" || conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "close")}>Encerrar</button>
+                        </span>
+                      </header>
+                      <div className="thread-messages">
+                        {threadLoading ? (
+                          <p className="thread-loading">Carregando mensagens…</p>
+                        ) : conversationMessages.length ? (
+                          conversationMessages.map((message, index) => {
+                            const time = message.providerTimestamp ?? message.createdAt;
+                            const prev = conversationMessages[index - 1];
+                            const outbound = message.direction === "outbound";
+                            const showSeparator = !prev || !isSameDay(prev.providerTimestamp ?? prev.createdAt, time);
+                            return (
+                              <Fragment key={message.id}>
+                                {showSeparator ? <div className="thread-day">{daySeparator(time)}</div> : null}
+                                <div className={`thread-message${outbound ? " thread-message-out" : " thread-message-in"}`}>
+                                  {message.type === "image" ? (
+                                    <div className="thread-media">
+                                      {message.mediaUrl ? <Image unoptimized src={message.mediaUrl} width={480} height={480} alt="Imagem enviada na conversa" /> : <span className="thread-media-fallback">Imagem indisponível</span>}
+                                      {message.body ? <p>{message.body}</p> : null}
+                                    </div>
+                                  ) : message.type === "audio" ? (
+                                    <div className="thread-media">
+                                      {message.mediaUrl ? <audio controls preload="metadata" src={message.mediaUrl} aria-label="Mensagem de áudio">Seu navegador não consegue reproduzir este áudio.</audio> : <span className="thread-media-fallback">Áudio indisponível</span>}
+                                      {message.body ? <p>{message.body}</p> : null}
+                                    </div>
+                                  ) : (
+                                    <p>{message.body || "Conteúdo expirado"}</p>
+                                  )}
+                                  <span className="thread-meta">{clockTime(time)}{outbound ? <i className="thread-delivery" data-status={message.status}>{message.status === "read" || message.status === "delivered" ? "✓✓" : "✓"}</i> : null}</span>
+                                </div>
+                              </Fragment>
+                            );
+                          })
+                        ) : (
+                          <p className="thread-loading">Nenhuma mensagem disponível.</p>
+                        )}
+                        <div ref={threadAnchorRef} />
+                      </div>
+                      {selectedConversation.mode === "human" && !selectedConversation.optedOutAt ? (
+                        <form className="human-reply" onSubmit={sendHumanReply}>
+                          <textarea id="human-message" ref={composerRef} value={humanReply} rows={1} maxLength={4096} onChange={autoGrow} onKeyDown={replyKeyDown} placeholder="Escreva como pessoa…" aria-label="Responder como pessoa" />
+                          <button type="submit" className="button button-primary" disabled={!humanReply.trim() || sendingReply}>{sendingReply ? "Enviando…" : "Enviar"}</button>
+                        </form>
+                      ) : (
+                        <div className={`thread-mode-bar${selectedConversation.optedOutAt ? " thread-mode-bar-locked" : ""}`}>
+                          {selectedConversation.optedOutAt ? (
+                            <><span className="thread-mode-icon" aria-hidden="true">⊘</span><p>Novas mensagens estão bloqueadas porque o contato pediu opt-out.</p></>
+                          ) : selectedConversation.mode === "closed" ? (
+                            <><span className="thread-mode-icon" aria-hidden="true">✓</span><p>Conversa encerrada. Reabra assumindo o atendimento para responder.</p><button className="button button-secondary" type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "handoff")}>Assumir</button></>
+                          ) : (
+                            <><span className="thread-mode-icon" aria-hidden="true">◎</span><p>A Umi está cuidando desta conversa.</p><button className="button button-primary" type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "handoff")}>{conversationAction === selectedConversation.id ? "Salvando…" : "Assumir"}</button></>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </section>
             </>
           ) : view === "settings" ? (
