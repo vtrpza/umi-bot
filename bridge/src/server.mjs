@@ -4,7 +4,7 @@ import makeWASocket, {
 } from "baileys";
 import { createServer } from "node:http";
 import { clearAuthState, remoteAuthState } from "./auth.mjs";
-import { normalizeIncomingMessage, receiptStatus } from "./messages.mjs";
+import { buildMessageContent, normalizeIncomingMessage, receiptStatus } from "./messages.mjs";
 import {
   canStartSession,
   isExpectedRestart,
@@ -19,14 +19,30 @@ import {
 const PORT = Number(process.env.PORT || 8080);
 const sessions = new Map();
 const noop = () => {};
+function baileysLog(level, args) {
+  const payload = { event: `baileys_${level}` };
+  for (const arg of args) {
+    if (typeof arg === "string") {
+      payload.message = arg;
+    } else if (arg instanceof Error) {
+      payload.name = arg.name;
+      payload.message = String(arg.message).slice(0, 300);
+    } else if (arg && typeof arg === "object") {
+      Object.assign(payload, arg);
+    }
+  }
+  (level === "warn" ? console.warn : console.error)(JSON.stringify(payload));
+}
+// Baileys is gated by `level`, so this must stay above "silent" or transport
+// failures (e.g. a rejected voice note) stay invisible.
 const logger = {
-  level: "silent",
+  level: "warn",
   trace: noop,
   debug: noop,
   info: noop,
-  warn: noop,
-  error: noop,
-  fatal: noop,
+  warn: (...args) => baileysLog("warn", args),
+  error: (...args) => baileysLog("error", args),
+  fatal: (...args) => baileysLog("fatal", args),
   child() { return this; },
 };
 
@@ -269,12 +285,31 @@ async function sendMessage(entry, request) {
   } else {
     if (!(file instanceof Blob)) throw Object.assign(new Error("INVALID_MESSAGE"), { status: 400 });
     const bytes = Buffer.from(await file.arrayBuffer());
-    content = metadata.type === "image"
-      ? { image: bytes, caption: typeof metadata.caption === "string" ? metadata.caption : undefined, mimetype: file.type }
-      : { audio: bytes, mimetype: file.type, ptt: Boolean(metadata.voice) };
+    content = buildMessageContent(metadata, bytes, file.type);
   }
-  const sent = await entry.socket.sendMessage(`${to}@s.whatsapp.net`, content);
-  if (!sent?.key.id) throw new Error("WHATSAPP_SEND_UNKNOWN");
+  const jid = `${to}@s.whatsapp.net`;
+  let sent;
+  try {
+    sent = await entry.socket.sendMessage(jid, content);
+  } catch (error) {
+    console.error(JSON.stringify({
+      event: "baileys_send_failed",
+      connectionId: entry.id,
+      type: metadata.type,
+      name: error?.name || "unknown",
+      message: String(error?.message || error).slice(0, 300),
+    }));
+    throw error;
+  }
+  if (!sent?.key.id) {
+    console.error(JSON.stringify({
+      event: "baileys_send_no_key",
+      connectionId: entry.id,
+      type: metadata.type,
+      keys: sent ? Object.keys(sent) : [],
+    }));
+    throw new Error("WHATSAPP_SEND_UNKNOWN");
+  }
   return { messageId: `${entry.id}:${sent.key.id}` };
 }
 

@@ -33,3 +33,45 @@ test("creds.update is merged before remote persistence", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("key types persist as a single document per type", async () => {
+  const originalFetch = globalThis.fetch;
+  const puts = [];
+  let gets = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    if (!init.method) {
+      gets += 1;
+      return new Response(null, { status: 404 });
+    }
+    if (init.method === "PUT") {
+      puts.push({ url: String(url), value: JSON.parse(String(init.body), BufferJSON.reviver) });
+      return Response.json({ saved: true });
+    }
+    return Response.json({ deleted: true });
+  };
+  try {
+    const auth = await remoteAuthState("861fdf4f-6024-4e91-801d-3666dfb56d6b");
+    gets = 0;
+    puts.length = 0;
+    const preKeys = Object.fromEntries(Array.from({ length: 812 }, (_, index) => [
+      `${index + 1}`,
+      { private: Buffer.from([index % 256]), public: Buffer.from([index % 255]) },
+    ]));
+    await auth.state.keys.set({ "pre-key": preKeys });
+    assert.equal(puts.length, 1, "812 pre-keys must persist in one write");
+    assert.match(puts[0].url, /state\.cHJlLWtleQ$/);
+    assert.equal(Object.keys(puts[0].value).length, 812);
+
+    gets = 0;
+    const values = await auth.state.keys.get("pre-key", ["1", "812", "missing"]);
+    assert.deepEqual(Object.keys(values).sort(), ["1", "812"]);
+    assert.equal(gets, 0, "cached document must serve reads without new fetches");
+
+    puts.length = 0;
+    await auth.state.keys.set({ "pre-key": { "1": null } });
+    assert.equal(puts.length, 1);
+    assert.equal(Object.keys(puts[0].value).length, 811);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

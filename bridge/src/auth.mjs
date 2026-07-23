@@ -28,47 +28,73 @@ async function write(connectionId, type, id, value) {
   });
 }
 
-async function remove(connectionId, type, id) {
-  await request(connectionId, type, id, { method: "DELETE" });
-}
-
 export async function clearAuthState(connectionId) {
   const response = await fetch(`${INTERNAL}/auth/${connectionId}`, { method: "DELETE" });
   if (!response.ok) throw new Error(`auth_clear_${response.status}`);
 }
 
+function wrapAppStateKey(type, value) {
+  if (type !== "app-state-sync-key" || value == null) return value;
+  return value instanceof proto.Message.AppStateSyncKeyData
+    ? value
+    : proto.Message.AppStateSyncKeyData.fromObject(value);
+}
+
+// Auth objects are stored as one document per key type (plus the creds
+// document). Baileys uploads up to 812 pre-keys on login; one object per key
+// id would fire hundreds of encrypted writes through the outbound binding and
+// starve the login handshake. Documents are cached in memory and every
+// persistence call is serialized through a single queue per connection.
 export async function remoteAuthState(connectionId) {
   const creds = await read(connectionId, "creds") ?? initAuthCreds();
   if (!creds.registered) await write(connectionId, "creds", "", creds);
-  let writes = Promise.resolve();
+  const docs = new Map();
+  let queue = Promise.resolve();
+  const enqueue = (task) => {
+    queue = queue.then(task);
+    return queue;
+  };
+  async function doc(type) {
+    let entry = docs.get(type);
+    if (!entry) {
+      entry = { data: (await read(connectionId, type)) ?? {} };
+      docs.set(type, entry);
+    }
+    return entry;
+  }
   const saveCreds = (update) => {
     if (update && typeof update === "object") Object.assign(creds, update);
-    writes = writes.then(() => write(connectionId, "creds", "", creds));
-    return writes;
+    return enqueue(() => write(connectionId, "creds", "", creds));
   };
   return {
     state: {
       creds,
       keys: {
         async get(type, ids) {
-          const values = await Promise.all(ids.map((id) => read(connectionId, type, id)));
-          return Object.fromEntries(ids.flatMap((id, index) => {
-            const value = values[index];
-            if (value === null) return [];
-            return [[id, type === "app-state-sync-key"
-              ? proto.Message.AppStateSyncKeyData.fromObject(value)
-              : value]];
+          const { data } = await doc(type);
+          return Object.fromEntries(ids.flatMap((id) => {
+            const value = data[id];
+            return value == null ? [] : [[id, wrapAppStateKey(type, value)]];
           }));
         },
         async set(data) {
-          await Promise.all(Object.entries(data).flatMap(([type, entries]) =>
-            Object.entries(entries ?? {}).map(([id, value]) => value === null
-              ? remove(connectionId, type, id)
-              : write(connectionId, type, id, value))
-          ));
+          const types = Object.entries(data);
+          for (const [type, entries] of types) {
+            const entry = await doc(type);
+            for (const [id, value] of Object.entries(entries ?? {})) {
+              if (value === null) delete entry.data[id];
+              else entry.data[id] = value;
+            }
+          }
+          return enqueue(async () => {
+            for (const [type] of types) {
+              await write(connectionId, type, "", docs.get(type).data);
+            }
+          });
         },
         async clear() {
-          await clearAuthState(connectionId);
+          docs.clear();
+          await enqueue(() => clearAuthState(connectionId));
         },
       },
     },

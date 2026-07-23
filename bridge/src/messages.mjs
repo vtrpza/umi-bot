@@ -98,3 +98,18 @@ export async function normalizeIncomingMessage(socket, message, logger) {
     ? { messageId: message.key.id, from, timestamp, messageType: "unsupported", text: null, file: null }
     : null;
 }
+
+export function buildMessageContent(metadata, bytes, fileMimeType) {
+  if (metadata.type === "image") {
+    return {
+      image: bytes,
+      caption: typeof metadata.caption === "string" ? metadata.caption : undefined,
+      mimetype: fileMimeType,
+    };
+  }
+  return {
+    audio: bytes,
+    mimetype: fileMimeType,
+    ptt: Boolean(metadata.voice),
+  };
+}

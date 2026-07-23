@@ -6,7 +6,7 @@ Atualizado em 22 de julho de 2026. Esta base descreve a oferta da Umi. Condiçõ
 
 A Umi é um agente de IA para o WhatsApp de pequenas empresas brasileiras. Ela aprende com as informações, os documentos e o catálogo da empresa, entende textos, imagens, mensagens de voz e áudios compatíveis, qualifica oportunidades e chama uma pessoa quando necessário.
 
-A configuração é guiada pelo celular, sem código e sem construtor de fluxos. O proprietário acompanha as conversas em uma inbox e pode assumir ou devolver o atendimento ao agente quando quiser.
+A configuração é guiada pelo celular, com código QR e sem construtor de fluxos. O proprietário acompanha as conversas em uma inbox e pode assumir ou devolver o atendimento ao agente quando quiser.
 
 ## Para quem é
 
@@ -18,9 +18,6 @@ A Umi foi criada inicialmente para empresas brasileiras de serviços e comércio
 - recebem leads de Instagram, Google, indicação ou anúncios Click-to-WhatsApp;
 - querem responder dúvidas repetidas e qualificar clientes antes do atendimento humano.
 
-Os segmentos iniciais incluem moda e varejo com catálogo, beleza e estética não médica, escolas e autoescolas, imobiliárias, manutenção residencial e serviços profissionais não regulados.
-
-O piloto não atende saúde clínica, aconselhamento jurídico ou financeiro, crédito, emprego, serviços para menores, emergências, política ou apostas.
 
 ## O que está incluído
 
