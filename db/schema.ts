@@ -160,6 +160,7 @@ export const bots = sqliteTable(
     privacyUrl: text("privacy_url"),
     vectorStoreId: text("vector_store_id"),
     status: text("status").notNull().default("draft"),
+    onboardedAt: integer("onboarded_at", { mode: "timestamp_ms" }),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
       .default(nowMs),

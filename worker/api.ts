@@ -69,6 +69,7 @@ type BotRow = {
   privacy_url: string | null;
   vector_store_id: string | null;
   status: string;
+  onboarded_at: number | null;
   created_at: number;
   updated_at: number;
 };
@@ -173,6 +174,7 @@ function publicAgent(bot: BotRow) {
     privacyUrl: bot.privacy_url,
     hasKnowledge: Boolean(bot.vector_store_id),
     status: bot.status,
+    onboarded: Boolean(bot.onboarded_at),
     createdAt: bot.created_at,
     updatedAt: bot.updated_at,
   };
@@ -590,6 +592,10 @@ async function patchAgent(
     context.bot.id,
     context.workspace.id,
   ).run();
+  // ponytail: latch onboarding on first identity save; one-way, never cleared by edits.
+  await db.prepare(
+    "UPDATE bots SET onboarded_at = unixepoch() * 1000 WHERE id = ?1 AND workspace_id = ?2 AND onboarded_at IS NULL AND company_name != '' AND business_description != ''",
+  ).bind(context.bot.id, context.workspace.id).run();
   const bot = await db.prepare(
     "SELECT * FROM bots WHERE id = ?1 AND workspace_id = ?2",
   ).bind(context.bot.id, context.workspace.id).first<BotRow>();

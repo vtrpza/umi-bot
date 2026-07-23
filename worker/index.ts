@@ -40,6 +40,14 @@ function isAdminAppPath(path: string): boolean {
   return path === "/app/admin" || path.startsWith("/app/admin/");
 }
 
+async function isOnboarded(env: Env, userId: string): Promise<boolean> {
+  if (!env.DB) return false;
+  const row = await env.DB.prepare(
+    "SELECT b.onboarded_at AS onboarded_at FROM bots b JOIN workspaces w ON w.id = b.workspace_id WHERE w.owner_id = ?1 LIMIT 1",
+  ).bind(userId).first<{ onboarded_at: number | null }>();
+  return Boolean(row?.onboarded_at);
+}
+
 function secureResponse(response: Response, request: Request, env: Env): Response {
   const headers = new Headers(response.headers);
   const path = new URL(request.url).pathname;
@@ -86,6 +94,15 @@ async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise
       }
       if (isAdminAppPath(url.pathname) && !session.isSuper) {
         return secureResponse(Response.redirect(new URL("/app", url), 302), request, env);
+      }
+      if (!session.isSuper) {
+        const onboarded = await isOnboarded(env, session.userId);
+        if (!onboarded && url.pathname !== "/app/onboarding") {
+          return secureResponse(Response.redirect(new URL("/app/onboarding", url), 302), request, env);
+        }
+        if (onboarded && url.pathname === "/app/onboarding") {
+          return secureResponse(Response.redirect(new URL("/app", url), 302), request, env);
+        }
       }
     }
 

@@ -8,11 +8,11 @@ export const metadata: Metadata = {
 };
 
 const sections = {
-  onboarding: { initialView: "wizard" as const, initialStep: 0 },
+  onboarding: { initialView: "wizard" as const, initialStep: 0, mode: "onboarding" as const },
   conversas: { initialView: "inbox" as const, initialStep: 0 },
-  agente: { initialView: "wizard" as const, initialStep: 0 },
+  agente: { initialView: "wizard" as const, initialStep: 0, mode: "edit" as const },
   admin: { initialView: "admin" as const, initialStep: 0 },
-  "configuracoes/whatsapp": { initialView: "wizard" as const, initialStep: 4 },
+  "configuracoes/whatsapp": { initialView: "wizard" as const, initialStep: 4, mode: "edit" as const },
   "configuracoes/plano": { initialView: "settings" as const, initialStep: 0 },
 };
 

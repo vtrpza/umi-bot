@@ -71,6 +71,13 @@
       "when": 1784759823978,
       "tag": "0009_abnormal_scarlet_witch",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1784839096999,
+      "tag": "0010_rainy_cannonball",
+      "breakpoints": true
     }
   ]
 }

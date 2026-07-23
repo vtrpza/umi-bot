@@ -118,6 +118,7 @@ type AdminOverview = {
 type HomeProps = {
   initialView?: View;
   initialStep?: number;
+  mode?: "onboarding" | "edit";
 };
 
 type MetaSdk = {
@@ -361,7 +362,7 @@ function isSameDay(a: number, b: number): boolean {
   return new Date(a).toDateString() === new Date(b).toDateString();
 }
 
-export function UmiExperience({ initialView = "landing", initialStep = 0 }: HomeProps) {
+export function UmiExperience({ initialView = "landing", initialStep = 0, mode = "edit" }: HomeProps) {
   const [view, setView] = useState<View>(initialView);
   const [step, setStep] = useState(initialStep);
   const [draft, setDraft] = useState<AgentDraft>({
@@ -638,6 +639,11 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
   function openDashboard() {
     setView("dashboard");
     window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function exitWizard() {
+    if (initialView === "wizard") window.location.assign("/app");
+    else openDashboard();
   }
 
   function updateDraft(field: keyof AgentDraft, value: string) {
@@ -1233,12 +1239,12 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
 
   async function saveAndExit() {
     if (!identityReady) {
-      openDashboard();
+      exitWizard();
       return;
     }
     try {
       await saveAgent();
-      openDashboard();
+      exitWizard();
     } catch {
       // saveAgent renders the actionable message.
     }
@@ -1247,7 +1253,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
   async function finishAgent() {
     try {
       await saveAgent(whatsappReady ? "active" : "draft");
-      openDashboard();
+      exitWizard();
     } catch {
       // saveAgent renders the actionable message.
     }
@@ -1268,7 +1274,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
             <button className={`side-link ${view === "inbox" ? "side-link-active" : ""}`} type="button" onClick={() => setView("inbox")}>
               <span aria-hidden="true">▣</span> Conversas
             </button>
-            <button className="side-link" type="button" onClick={() => { setStep(0); setView("wizard"); }}>
+            <button className="side-link" type="button" onClick={() => window.location.assign("/app/agente")}>
               <span aria-hidden="true">◎</span> Meu agente
             </button>
             <button className={`side-link ${view === "settings" ? "side-link-active" : ""}`} type="button" onClick={() => setView("settings")}>
@@ -1630,7 +1636,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
         <nav className="bottom-nav" aria-label="Navegação mobile">
           <button className={view === "dashboard" ? "active" : ""} type="button" onClick={openDashboard}><span aria-hidden="true">⌂</span>Início</button>
           <button className={view === "inbox" ? "active" : ""} type="button" onClick={() => setView("inbox")}><span aria-hidden="true">▣</span>Conversas</button>
-          <button type="button" onClick={() => { setStep(0); setView("wizard"); }}><span aria-hidden="true">◎</span>Agente</button>
+          <button type="button" onClick={() => window.location.assign("/app/agente")}><span aria-hidden="true">◎</span>Agente</button>
           <button className={view === "settings" || view === "admin" ? "active" : ""} type="button" onClick={() => setView("settings")}><span aria-hidden="true">⚙</span>Ajustes</button>
         </nav>
       </main>
@@ -1646,7 +1652,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
             <Brand />
           </button>
           <div className="wizard-intro">
-            <span className="eyebrow">Novo agente</span>
+            <span className="eyebrow">{mode === "onboarding" ? "Novo agente" : "Meu agente"}</span>
             <h1>Vamos criar alguém que atende como você.</h1>
             <p>Cinco passos, sem código. Você pode ajustar tudo antes de conectar.</p>
           </div>
@@ -1668,7 +1674,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
 
         <section className="wizard-main">
           <header className="wizard-topbar">
-            <button className="back-link" type="button" onClick={openDashboard}>← Voltar ao dashboard</button>
+            <button className="back-link" type="button" onClick={exitWizard}>← Voltar ao painel</button>
             <span>Etapa {step + 1} de {steps.length}</span>
           </header>
           <div className="mobile-progress" aria-label={`Etapa ${step + 1} de ${steps.length}`}>
