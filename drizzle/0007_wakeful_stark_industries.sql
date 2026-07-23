@@ -1,0 +1,1 @@
+ALTER TABLE `messages` ADD `provider_media_sha256` text;

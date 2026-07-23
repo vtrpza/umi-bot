@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+const root = new URL("../", import.meta.url);
+const [router, api, transport, container, page, config, bridge] = await Promise.all([
+  readFile(new URL("worker/integration-router.ts", root), "utf8"),
+  readFile(new URL("worker/api.ts", root), "utf8"),
+  readFile(new URL("worker/whatsapp.ts", root), "utf8"),
+  readFile(new URL("worker/baileys-container.ts", root), "utf8"),
+  readFile(new URL("app/page.tsx", root), "utf8"),
+  readFile(new URL("vite.config.ts", root), "utf8"),
+  readFile(new URL("bridge/src/server.mjs", root), "utf8"),
+]);
+
+test("automatic and human replies share provider dispatch", () => {
+  assert.match(router, /sendWhatsAppTextTransport/);
+  assert.match(router, /sendWhatsAppMediaTransport/);
+  assert.match(router, /wc\.id AS connection_id, wc\.provider/);
+  assert.match(api, /sendWhatsAppTextTransport/);
+  assert.match(api, /SELECT id, provider, phone_number_id FROM whatsapp_connections/);
+  assert.match(transport, /connection\.provider === "meta"/);
+  assert.match(transport, /containerFetch/);
+  assert.doesNotMatch(transport, /AbortSignal/);
+});
+
+test("generic connection routes preserve legacy Meta endpoints", () => {
+  for (const endpoint of ["start", "status", "complete", "disconnect"])
+    assert.match(router, new RegExp(`/api/whatsapp/connect/${endpoint}`));
+  for (const endpoint of ["start", "complete", "disconnect"])
+    assert.match(router, new RegExp(`/api/meta/connect/${endpoint}`));
+  assert.match(router, /method: "qr"/);
+  assert.match(router, /method: "embedded_signup"/);
+  assert.match(page, /payload\.method === "qr"/);
+  assert.match(page, /loadMetaSdk\(payload\.appId\)/);
+  assert.match(page, /cache: "no-store"/);
+});
+
+test("unknown bridge outcome preserves the pending connection for reconciliation", () => {
+  assert.match(router, /const rejected = error instanceof WhatsAppTransportError\s+&& \(error\.outcome === "rejected" \|\| error\.status === 503\);/);
+  assert.match(router, /if \(rejected\) \{\s+await db\.prepare\(\s+"DELETE FROM whatsapp_connections/);
+  assert.match(router, /error\.outcome === "unknown"\) \{\s+return json\(\{ method: "qr", status: "reconnecting"/);
+});
+
+test("container is singleton basic and auth stays behind the outbound binding", () => {
+  assert.match(config, /instance_type: "basic"/);
+  assert.match(config, /max_instances: 1/);
+  assert.match(container, /static outboundByHost = \{ "umi\.internal": outbound \}/);
+  assert.match(container, /status IN \('pending', 'connected'\)/);
+  assert.match(bridge, /const sessions = new Map\(\)/);
+  assert.match(bridge, /status: "logged_out"/);
+  assert.doesNotMatch(bridge, /useMultiFileAuthState/);
+});
+
+test("Baileys messages and receipts are idempotency-ready", () => {
+  assert.match(router, /ON CONFLICT\(meta_message_id\) DO NOTHING/);
+  assert.match(router, /baileys:message:\$\{entityId\}/);
+  assert.match(router, /baileys:status:\$\{entityId\}:\$\{status\}/);
+  assert.match(router, /processWhatsAppStatus/);
+  assert.match(router, /WHEN \?1 = 'read' THEN 'read'/);
+});

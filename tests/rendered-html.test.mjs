@@ -71,11 +71,11 @@ test("renderiza a landing comercial e os headers de segurança", async () => {
   assert.match(html, /<title>Agente de IA para WhatsApp que atende e qualifica \| Umi<\/title>/i);
   assert.match(html, /Seu WhatsApp responde clientes, qualifica oportunidades/);
   assert.match(html, /Criar meu agente grátis/);
-  assert.match(html, /API oficial da Meta/);
+  assert.match(html, /Conexão guiada/);
   assert.match(html, /IA da OpenAI/);
   assert.match(html, /Você assume quando quiser/);
-  assert.match(html, /R\$<\/small>299/);
-  assert.doesNotMatch(html, /WhatsApp em breve|consultar_agenda|Clínica Aurora|react-loading-skeleton/i);
+  assert.match(html, /R\$<\/small>394,68/);
+  assert.doesNotMatch(html, /API oficial da Meta|WhatsApp oficial|homologa(?:ção|cao)|Baileys|WhatsApp em breve|consultar_agenda|Clínica Aurora|react-loading-skeleton/i);
 });
 
 test("publica preços, páginas SEO, robots, sitemap e manifest", async () => {
@@ -83,7 +83,7 @@ test("publica preços, páginas SEO, robots, sitemap e manifest", async () => {
     "/precos",
     "/agente-ia-whatsapp",
     "/chatbot-whatsapp",
-    "/whatsapp-api-oficial",
+    "/whatsapp",
     "/para/servicos",
     "/privacidade",
     "/termos",
@@ -95,6 +95,10 @@ test("publica preços, páginas SEO, robots, sitemap e manifest", async () => {
     assert.match(await response.text(), /<h1>/, path);
   }
 
+  const legacyWhatsapp = await render("/whatsapp-api-oficial");
+  assert.equal(legacyWhatsapp.status, 307);
+  assert.match(legacyWhatsapp.headers.get("location") ?? "", /\/whatsapp$/);
+
   const robots = await render("/robots.txt");
   assert.equal(robots.status, 200);
   assert.match(await robots.text(), /Disallow: \/api\//);
@@ -103,6 +107,8 @@ test("publica preços, páginas SEO, robots, sitemap e manifest", async () => {
   assert.equal(sitemap.status, 200);
   const sitemapText = await sitemap.text();
   assert.match(sitemapText, /\/agente-ia-whatsapp/);
+  assert.match(sitemapText, /\/whatsapp/);
+  assert.doesNotMatch(sitemapText, /whatsapp-api-oficial/);
   assert.match(sitemapText, /\/para\/servicos/);
 
   const manifest = await render("/manifest.webmanifest");

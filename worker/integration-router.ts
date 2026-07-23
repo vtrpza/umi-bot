@@ -20,20 +20,35 @@ import {
 import {
   MetaApiError,
   completeEmbeddedSignup,
+  downloadWhatsAppMedia,
   exchangeEmbeddedSignupCode,
   readVerifiedMetaWebhook,
   routeInboundMessage,
-  sendWhatsAppText,
+  hasWhatsAppMediaSignature,
   startEmbeddedSignup,
   subscribeWhatsAppBusinessAccount,
   validateMetaWebhookChallenge,
-  type MetaMessageEvent,
+  whatsAppMediaLimit,
 } from "./meta";
+import {
+  WhatsAppTransportError,
+  baileysSessionStatus,
+  destroyBaileysSession,
+  sendWhatsAppMediaTransport,
+  sendWhatsAppTextTransport,
+  startBaileysSession,
+  type WhatsAppProvider,
+} from "./whatsapp";
+import { deleteBaileysAuthState } from "./baileys-auth";
 import {
   OpenAIError,
   deleteKnowledgeFile,
   deleteKnowledgeStore,
+  supportsAudioTranscription,
   runAgentDecision,
+  synthesizeSpeech,
+  transcribeAudio,
+  type AgentCatalogItem,
   type AgentMessage,
   type AgentRunResult,
 } from "./openai";
@@ -52,6 +67,9 @@ const INTEGRATION_KINDS = new Set<IntegrationEvent["kind"]>([
   "meta.message.received",
   "meta.status.updated",
   "meta.template.updated",
+  "baileys.message.received",
+  "baileys.status.updated",
+  "baileys.connection.updated",
   "asaas.payment.updated",
   "asaas.subscription.updated",
 ]);
@@ -68,10 +86,12 @@ type WorkspaceRow = {
 };
 
 type ConnectionRow = {
+  id: string;
   workspace_id: string;
   waba_id: string;
   phone_number_id: string;
   display_phone: string;
+  provider: WhatsAppProvider;
   status: string;
 };
 
@@ -108,12 +128,17 @@ type InboundRow = {
   content_expires_at: number | null;
   body: string | null;
   message_type: string;
+  provider_media_id: string | null;
+  provider_media_sha256: string | null;
+  media_key: string | null;
+  media_type: string | null;
   provider_timestamp: number | null;
   conversation_id: string;
   contact_id: string;
   mode: "bot" | "human" | "closed";
   opted_out_at: number | null;
   disclosure_sent_at: number | null;
+  audio_disclosure_sent_at: number | null;
   last_inbound_at: number | null;
   workspace_status: string;
   plan_code: string;
@@ -129,7 +154,36 @@ type InboundRow = {
   privacy_url: string | null;
   vector_store_id: string | null;
   bot_status: string;
+  connection_id: string;
+  provider: WhatsAppProvider;
   phone_number_id: string;
+};
+
+type WhatsAppMessageEvent = {
+  entityId: string;
+  from: string;
+  timestamp: string;
+  messageType: string;
+  text: string | null;
+  media: {
+    id: string;
+    mimeType: string;
+    sha256: string;
+    caption: string | null;
+  } | null;
+};
+
+type CatalogRow = {
+  id: string;
+  sku: string | null;
+  name: string;
+  description: string | null;
+  price_cents: number;
+  currency: string;
+  options_json: string | null;
+  available: number | boolean;
+  image_key: string;
+  image_media_type: string;
 };
 
 type WebhookRow = {
@@ -145,6 +199,8 @@ type ExportCleanupRow = {
   owner_email: string;
   bot_id: string | null;
   vector_store_id: string | null;
+  connection_id: string | null;
+  whatsapp_provider: WhatsAppProvider | null;
   waba_id: string | null;
   billing_status: string | null;
 };
@@ -175,6 +231,21 @@ function routePath(url: URL): string {
 function database(env: Env): Database {
   if (!env.DB) throw new AuthConfigurationError("O binding D1 DB não está configurado.");
   return env.DB.withSession("first-primary");
+}
+
+/** Removes every private object owned by one workspace without touching another prefix. */
+export async function deleteWorkspaceMedia(env: Env, workspaceId: string): Promise<void> {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(workspaceId)) {
+    throw new IntegrationInputError("INVALID_WORKSPACE", "Workspace inválido para limpeza de mídia.");
+  }
+  if (!env.MEDIA) throw new AuthConfigurationError("O binding R2 MEDIA não está configurado.");
+  const prefix = `workspace/${workspaceId}/`;
+  let cursor: string | undefined;
+  do {
+    const page = await env.MEDIA.list({ prefix, cursor, limit: 1_000 });
+    if (page.objects.length) await env.MEDIA.delete(page.objects.map((object) => object.key));
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
 }
 
 type StringSecret =
@@ -240,18 +311,21 @@ async function assertAgentReady(db: Database, workspaceId: string): Promise<void
   const agent = await db.prepare(
     `SELECT company_name, business_description,
        (SELECT count(*) FROM knowledge_files k
-        WHERE k.workspace_id = b.workspace_id AND k.bot_id = b.id AND k.status = 'ready') AS ready_files
+        WHERE k.workspace_id = b.workspace_id AND k.bot_id = b.id AND k.status = 'ready') AS ready_files,
+       (SELECT count(*) FROM products p WHERE p.workspace_id = b.workspace_id) AS products
      FROM bots b WHERE b.workspace_id = ?1 LIMIT 1`,
   ).bind(workspaceId).first<{
     company_name: string;
     business_description: string;
     ready_files: number;
+    products: number;
   }>();
-  if (!agent?.company_name.trim() || !agent.business_description.trim() || agent.ready_files < 1) {
+  if (!agent?.company_name.trim() || !agent.business_description.trim()
+    || (agent.ready_files < 1 && agent.products < 1)) {
     throw new RouterError(
       409,
       "AGENT_NOT_READY",
-      "Conclua os dados do negócio e envie ao menos um arquivo antes de conectar o WhatsApp.",
+      "Conclua os dados do negócio e adicione um arquivo ou produto antes de conectar o WhatsApp.",
     );
   }
 }
@@ -373,6 +447,62 @@ function parseQuestions(value: string): string[] {
   }
 }
 
+function parseProductOptions(value: string | null): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string").slice(0, 20)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function agentCatalogItem(row: CatalogRow): AgentCatalogItem {
+  return {
+    id: row.id,
+    sku: row.sku,
+    name: row.name,
+    description: row.description?.slice(0, 300) ?? null,
+    priceCents: row.price_cents,
+    currency: row.currency,
+    options: parseProductOptions(row.options_json),
+    available: Boolean(row.available),
+  };
+}
+
+async function workspaceCatalog(db: Database, workspaceId: string): Promise<CatalogRow[]> {
+  return (await db.prepare(
+    `SELECT id, sku, name, description, price_cents, currency, options_json, available,
+       image_key, image_media_type FROM products
+     WHERE workspace_id = ?1 ORDER BY available DESC, updated_at DESC LIMIT 100`,
+  ).bind(workspaceId).all<CatalogRow>()).results;
+}
+
+function brl(cents: number): string {
+  return new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(cents / 100);
+}
+
+function productCaption(product: CatalogRow): string {
+  const options = parseProductOptions(product.options_json);
+  return [
+    product.name,
+    brl(product.price_cents),
+    product.available ? "Disponível agora" : "Indisponível no momento",
+    options.length ? `Opções: ${options.join(", ")}` : null,
+  ].filter(Boolean).join("\n").slice(0, 1_024);
+}
+
+async function blobDataUrl(file: Blob): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return `data:${file.type};base64,${btoa(binary)}`;
+}
+
 function addPeriod(now: number, cycle: BillingPeriod): number {
   const date = new Date(now);
   if (cycle === "annual") date.setUTCFullYear(date.getUTCFullYear() + 1);
@@ -430,11 +560,16 @@ async function enqueueEvents(
   }
 }
 
-async function persistMetaInbound(
+async function persistWhatsAppInbound(
   db: Database,
-  event: MetaMessageEvent,
+  event: WhatsAppMessageEvent,
   workspaceId: string,
-): Promise<void> {
+  mediaKey: string | null = null,
+): Promise<{ inserted: boolean; messageId: string }> {
+  const existing = await db.prepare(
+    "SELECT id FROM messages WHERE meta_message_id = ?1 LIMIT 1",
+  ).bind(event.entityId).first<string>("id");
+  if (existing) return { inserted: false, messageId: existing };
   const now = Date.now();
   const timestamp = new Date(event.timestamp).getTime();
   const conversation = await db.prepare(
@@ -452,22 +587,32 @@ async function persistMetaInbound(
   ).first<string>("id");
   if (!conversation) throw new Error("conversation_upsert_failed");
 
-  await db.prepare(
+  const messageId = crypto.randomUUID();
+  const inserted = await db.prepare(
     `INSERT INTO messages
-       (id, workspace_id, conversation_id, meta_message_id, direction, type, body,
-        status, provider_timestamp, content_expires_at, created_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, 'inbound', ?5, ?6, 'received', ?7, ?8,
-       max(?9, coalesce((SELECT max(created_at) + 1 FROM messages
-         WHERE workspace_id = ?2 AND conversation_id = ?3), ?9)),
-       max(?9, coalesce((SELECT max(created_at) + 1 FROM messages
-         WHERE workspace_id = ?2 AND conversation_id = ?3), ?9)))
+       (id, workspace_id, conversation_id, meta_message_id, provider_media_id, provider_media_sha256, media_key, media_type,
+        direction, type, body, status, provider_timestamp, content_expires_at, created_at, updated_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'inbound', ?9, ?10, 'received', ?11, ?12,
+       max(?13, coalesce((SELECT max(created_at) + 1 FROM messages
+         WHERE workspace_id = ?2 AND conversation_id = ?3), ?13)),
+       max(?13, coalesce((SELECT max(created_at) + 1 FROM messages
+         WHERE workspace_id = ?2 AND conversation_id = ?3), ?13)))
      ON CONFLICT(meta_message_id) DO NOTHING`,
   ).bind(
-    crypto.randomUUID(), workspaceId, conversation, event.entityId,
-    event.messageType === "text" ? "text" : "unsupported",
-    event.messageType === "text" ? event.text : null,
+    messageId, workspaceId, conversation, event.entityId,
+    event.media?.id ?? null,
+    event.media?.sha256 ?? null,
+    mediaKey,
+    event.media?.mimeType ?? null,
+    event.messageType === "text"
+      ? "text"
+      : (event.messageType === "image" || event.messageType === "audio") && event.media
+        ? event.messageType
+        : "unsupported",
+    event.messageType === "text" ? event.text : event.media?.caption ?? null,
     timestamp, now + DAY_MS, now,
   ).run();
+  return { inserted: inserted.meta.changes === 1, messageId };
 }
 
 async function metaWebhook(request: Request, env: Env): Promise<Response> {
@@ -493,16 +638,17 @@ async function metaWebhook(request: Request, env: Env): Promise<Response> {
     let connection = connections.get(key);
     if (connection === undefined) {
       connection = await db.prepare(
-        `SELECT workspace_id, waba_id, phone_number_id, display_phone, status
+        `SELECT id, workspace_id, waba_id, phone_number_id, display_phone, provider, status
          FROM whatsapp_connections
-         WHERE waba_id = ?1 AND phone_number_id = ?2 AND status = 'connected' LIMIT 1`,
+         WHERE waba_id = ?1 AND phone_number_id = ?2 AND provider = 'meta'
+           AND status = 'connected' LIMIT 1`,
       ).bind(event.wabaId, event.phoneNumberId).first<ConnectionRow>();
       connections.set(key, connection);
     }
     if (!connection) continue;
 
     if (event.kind === "meta.message.received") {
-      await persistMetaInbound(db, event, connection.workspace_id);
+      await persistWhatsAppInbound(db, event, connection.workspace_id);
     }
     const status = await persistWebhookEvent(
       db,
@@ -656,13 +802,13 @@ async function completeMetaConnection(request: Request, env: Env): Promise<Respo
     try {
       const reservation = await db.prepare(
         `INSERT INTO whatsapp_connections
-           (id, workspace_id, waba_id, phone_number_id, display_phone, status, updated_at)
-         SELECT ?1, ?2, ?3, ?4, '', 'pending', ?5 FROM workspaces
+           (id, workspace_id, waba_id, phone_number_id, display_phone, provider, status, updated_at)
+         SELECT ?1, ?2, ?3, ?4, '', 'meta', 'pending', ?5 FROM workspaces
          WHERE id = ?2 AND (?6 = 1 OR status NOT IN ('canceled', 'export_only'))
          ON CONFLICT(workspace_id) DO UPDATE SET
            id = excluded.id, waba_id = excluded.waba_id,
            phone_number_id = excluded.phone_number_id, display_phone = '',
-           status = 'pending', connected_at = NULL, updated_at = excluded.updated_at
+           provider = 'meta', status = 'pending', connected_at = NULL, updated_at = excluded.updated_at
          WHERE whatsapp_connections.status = 'disconnected'`,
       ).bind(
         reservationId,
@@ -868,6 +1014,141 @@ async function disconnectMeta(request: Request, env: Env): Promise<Response> {
   ]);
   if (!connection.meta.changes) throw new RouterError(409, "WHATSAPP_STATE_CHANGED", "A conexão mudou durante a solicitação.");
   await recordAudit(db, workspace.id, "meta.connect.disconnected", {}, session.userId);
+  return json({ connected: false });
+}
+
+function newConnectionProvider(env: Env): WhatsAppProvider {
+  const provider = env.WHATSAPP_PROVIDER?.trim() || "meta";
+  if (provider !== "meta" && provider !== "baileys") {
+    throw new RouterError(503, "WHATSAPP_PROVIDER_INVALID", "A conexão do WhatsApp não está configurada.");
+  }
+  return provider;
+}
+
+async function startWhatsAppConnection(request: Request, env: Env): Promise<Response> {
+  if (newConnectionProvider(env) === "meta") {
+    const response = await startMetaConnection(request, env);
+    return json({ method: "embedded_signup", ...await response.json<Record<string, unknown>>() });
+  }
+  if (request.method !== "POST") return methodNotAllowed("POST");
+  const { db, session, workspace } = await privateWorkspace(request, env);
+  if (!session.isSuper && ["canceled", "export_only"].includes(workspace.status)) {
+    throw new RouterError(403, "WORKSPACE_READ_ONLY", "Esta conta está disponível apenas para consulta.");
+  }
+  await assertAgentReady(db, workspace.id);
+  const existing = await db.prepare(
+    `SELECT id, provider, status FROM whatsapp_connections WHERE workspace_id = ?1 LIMIT 1`,
+  ).bind(workspace.id).first<{ id: string; provider: WhatsAppProvider; status: string }>();
+  if (existing && existing.status !== "disconnected" && existing.status !== "failed") {
+    if (existing.provider !== "baileys") {
+      throw new RouterError(409, "WHATSAPP_ALREADY_CONNECTED", "Desconecte o WhatsApp atual antes de conectar outro número.");
+    }
+    const state = await startBaileysSession(env, existing.id);
+    return json({ method: "qr", ...state });
+  }
+  const active = await db.prepare(
+    `SELECT count(*) AS count FROM whatsapp_connections
+     WHERE provider = 'baileys' AND status IN ('pending', 'connected')`,
+  ).first<number>("count");
+  if ((active ?? 0) >= 10) {
+    throw new RouterError(503, "WHATSAPP_CAPACITY_REACHED", "A capacidade de conexões está temporariamente esgotada.");
+  }
+  const id = crypto.randomUUID();
+  const placeholder = `baileys:${id}`;
+  const reserved = await db.prepare(
+    `INSERT INTO whatsapp_connections
+       (id, workspace_id, waba_id, phone_number_id, display_phone, provider, status, updated_at)
+     VALUES (?1, ?2, ?3, ?3, '', 'baileys', 'pending', unixepoch() * 1000)
+     ON CONFLICT(workspace_id) DO UPDATE SET id = excluded.id, waba_id = excluded.waba_id,
+       phone_number_id = excluded.phone_number_id, display_phone = '', provider = 'baileys',
+       status = 'pending', connected_at = NULL, updated_at = excluded.updated_at
+     WHERE whatsapp_connections.status IN ('disconnected', 'failed')`,
+  ).bind(id, workspace.id, placeholder).run();
+  if (reserved.meta.changes !== 1) {
+    throw new RouterError(409, "WHATSAPP_STATE_CHANGED", "A conexão mudou durante a solicitação.");
+  }
+  try {
+    const state = await startBaileysSession(env, id);
+    await recordAudit(db, workspace.id, "baileys.connect.started", {}, session.userId);
+    return json({ method: "qr", ...state });
+  } catch (error) {
+    const rejected = error instanceof WhatsAppTransportError
+      && (error.outcome === "rejected" || error.status === 503);
+    if (rejected) {
+      await db.prepare(
+        "DELETE FROM whatsapp_connections WHERE id = ?1 AND workspace_id = ?2 AND status = 'pending'",
+      ).bind(id, workspace.id).run();
+      await deleteBaileysAuthState(env, id).catch(() => undefined);
+    }
+    if (error instanceof WhatsAppTransportError && error.status === 503) {
+      throw new RouterError(503, "WHATSAPP_CAPACITY_REACHED", "A capacidade de conexões está temporariamente esgotada.");
+    }
+    if (error instanceof WhatsAppTransportError && error.outcome === "unknown") {
+      return json({ method: "qr", status: "reconnecting", qr: null, displayPhone: null, error: null });
+    }
+    throw error;
+  }
+}
+
+async function whatsappConnectionStatus(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET") return methodNotAllowed("GET");
+  const { db, workspace } = await privateWorkspace(request, env);
+  const connection = await db.prepare(
+    `SELECT id, provider, status, display_phone FROM whatsapp_connections
+     WHERE workspace_id = ?1 LIMIT 1`,
+  ).bind(workspace.id).first<{
+    id: string;
+    provider: WhatsAppProvider;
+    status: string;
+    display_phone: string;
+  }>();
+  if (!connection || connection.status === "disconnected") {
+    return json({ method: newConnectionProvider(env) === "meta" ? "embedded_signup" : "qr", status: "disconnected", connected: false });
+  }
+  if (connection.provider === "meta") {
+    return json({ method: "embedded_signup", status: connection.status, connected: connection.status === "connected", displayPhone: connection.display_phone || null });
+  }
+  const state = await baileysSessionStatus(env, connection.id);
+  return json({ method: "qr", ...state, connected: state.status === "connected" });
+}
+
+async function completeWhatsAppConnection(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") return methodNotAllowed("POST");
+  const { db, workspace } = await privateWorkspace(request, env);
+  const provider = await db.prepare(
+    "SELECT provider FROM whatsapp_connections WHERE workspace_id = ?1 LIMIT 1",
+  ).bind(workspace.id).first<WhatsAppProvider>("provider");
+  if (provider !== "baileys") return completeMetaConnection(request, env);
+  const connection = await db.prepare(
+    `SELECT status, display_phone FROM whatsapp_connections
+     WHERE workspace_id = ?1 AND provider = 'baileys' LIMIT 1`,
+  ).bind(workspace.id).first<{ status: string; display_phone: string }>();
+  if (connection?.status !== "connected") {
+    throw new RouterError(409, "WHATSAPP_CONNECTION_PENDING", "Conclua a leitura do QR para conectar o WhatsApp.");
+  }
+  return json({ connected: true, displayPhone: connection.display_phone || null });
+}
+
+async function disconnectWhatsApp(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") return methodNotAllowed("POST");
+  const { db, session, workspace } = await privateWorkspace(request, env);
+  const connection = await db.prepare(
+    `SELECT id, provider FROM whatsapp_connections
+     WHERE workspace_id = ?1 AND status <> 'disconnected' LIMIT 1`,
+  ).bind(workspace.id).first<{ id: string; provider: WhatsAppProvider }>();
+  if (!connection) throw new RouterError(404, "WHATSAPP_NOT_CONNECTED", "Nenhum WhatsApp conectado.");
+  if (connection.provider === "meta") return disconnectMeta(request, env);
+  await destroyBaileysSession(env, connection.id);
+  await db.batch([
+    db.prepare(
+      `UPDATE whatsapp_connections SET status = 'disconnected', updated_at = unixepoch() * 1000
+       WHERE id = ?1 AND workspace_id = ?2`,
+    ).bind(connection.id, workspace.id),
+    db.prepare(
+      "UPDATE bots SET status = 'paused', updated_at = unixepoch() * 1000 WHERE workspace_id = ?1",
+    ).bind(workspace.id),
+  ]);
+  await recordAudit(db, workspace.id, "baileys.connect.disconnected", {}, session.userId);
   return json({ connected: false });
 }
 
@@ -1110,7 +1391,7 @@ export async function prepareWorkspaceDeletion(env: Env, workspaceId: string): P
     }
     claimed = true;
   }
-  const [billing, wabaId] = await Promise.all([
+  const [billing, whatsapp] = await Promise.all([
     db.prepare(
       `SELECT status, billing_cycle, asaas_subscription_id
        FROM billing_accounts WHERE workspace_id = ?1 LIMIT 1`,
@@ -1120,9 +1401,9 @@ export async function prepareWorkspaceDeletion(env: Env, workspaceId: string): P
       asaas_subscription_id: string | null;
     }>(),
     db.prepare(
-      `SELECT waba_id FROM whatsapp_connections
+      `SELECT id, provider, waba_id FROM whatsapp_connections
        WHERE workspace_id = ?1 AND status <> 'disconnected' LIMIT 1`,
-    ).bind(workspaceId).first<string>("waba_id"),
+    ).bind(workspaceId).first<{ id: string; provider: WhatsAppProvider; waba_id: string }>(),
   ]);
   if (billing?.status === "pending") {
     if (claimed) {
@@ -1152,7 +1433,15 @@ export async function prepareWorkspaceDeletion(env: Env, workspaceId: string): P
   if (billing && billing.status !== "canceled" && billing.billing_cycle === "monthly") {
     await deleteAsaasSubscription(env, billing.asaas_subscription_id!);
   }
-  if (wabaId) await unsubscribeMeta(env, wabaId);
+  if (whatsapp?.provider === "meta") await unsubscribeMeta(env, whatsapp.waba_id);
+  if (whatsapp?.provider === "baileys") {
+    try {
+      await destroyBaileysSession(env, whatsapp.id);
+    } catch {
+      console.error(JSON.stringify({ event: "baileys_remote_logout_unknown", connectionId: whatsapp.id }));
+    }
+    await deleteBaileysAuthState(env, whatsapp.id);
+  }
   await db.batch([
     db.prepare(
       `UPDATE billing_accounts SET status = 'canceled', canceled_at = coalesce(canceled_at, ?1),
@@ -1204,7 +1493,239 @@ async function cancelBilling(request: Request, env: Env): Promise<Response> {
   return json({ canceled: true, currentPeriodEnd: billing.current_period_end });
 }
 
+function validBridgeString(value: unknown, max: number): string | null {
+  return boundedString(value, max);
+}
+
+async function bridgePayload(request: Request): Promise<{ value: Record<string, unknown>; file: Blob | null }> {
+  const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  if (Number.isFinite(declared) && declared > 17 * 1024 * 1024) {
+    throw new IntegrationInputError("PAYLOAD_TOO_LARGE", "A mídia excede o limite permitido.");
+  }
+  if (contentType.startsWith("multipart/form-data")) {
+    const form = await request.formData();
+    const metadata = form.get("metadata");
+    const file = form.get("file");
+    if (typeof metadata !== "string" || metadata.length > MAX_JSON_BYTES) {
+      throw new IntegrationInputError("INVALID_BAILEYS_EVENT", "O evento interno é inválido.");
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(metadata);
+    } catch {
+      throw new IntegrationInputError("INVALID_BAILEYS_EVENT", "O evento interno é inválido.");
+    }
+    if (!isRecord(value) || !(file instanceof Blob)) {
+      throw new IntegrationInputError("INVALID_BAILEYS_EVENT", "O evento interno é inválido.");
+    }
+    return { value, file };
+  }
+  const { value } = await readBoundedJson(request, MAX_JSON_BYTES);
+  if (!isRecord(value)) throw new IntegrationInputError("INVALID_BAILEYS_EVENT", "O evento interno é inválido.");
+  return { value, file: null };
+}
+
+async function activateBaileysConnection(
+  db: Database,
+  connection: ConnectionRow,
+  displayPhone: string,
+): Promise<void> {
+  const now = Date.now();
+  const [updated] = await db.batch([
+    db.prepare(
+      `UPDATE whatsapp_connections SET display_phone = ?1, status = 'connected',
+       connected_at = coalesce(connected_at, ?2), updated_at = ?2
+       WHERE id = ?3 AND provider = 'baileys' AND status IN ('pending', 'connected')`,
+    ).bind(displayPhone, now, connection.id),
+    db.prepare(
+      `UPDATE usage_monthly SET test_replies = 0, updated_at = ?1
+       WHERE workspace_id = ?2
+         AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?2 AND status = 'trial_pending')`,
+    ).bind(now, connection.workspace_id),
+    db.prepare(
+      `UPDATE workspaces SET status = 'trialing', plan_code = 'trial',
+       trial_starts_at = ?1, trial_ends_at = ?2, updated_at = ?1
+       WHERE id = ?3 AND status = 'trial_pending'`,
+    ).bind(now, now + TRIAL_MS, connection.workspace_id),
+    db.prepare(
+      "UPDATE bots SET status = 'active', updated_at = ?1 WHERE workspace_id = ?2",
+    ).bind(now, connection.workspace_id),
+  ]);
+  if (!updated.meta.changes) throw new Error("baileys_connection_state_changed");
+  await recordAudit(
+    db,
+    connection.workspace_id,
+    "baileys.connect.completed",
+    {},
+    null,
+    `baileys-connected:${connection.id}`,
+  );
+}
+
+function bridgeConnection(value: Record<string, unknown>): string | null {
+  const connectionId = validBridgeString(value.connectionId, 64);
+  return connectionId && /^[0-9a-f-]{36}$/i.test(connectionId) ? connectionId : null;
+}
+
+/** Binding-only endpoint used by the Container for auth-independent state and events. */
+export async function handleBaileysInternalRequest(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const db = database(env);
+  if (url.pathname === "/sessions" && request.method === "GET") {
+    const rows = await db.prepare(
+      `SELECT id FROM whatsapp_connections
+       WHERE provider = 'baileys' AND status IN ('pending', 'connected') ORDER BY created_at LIMIT 10`,
+    ).all<{ id: string }>();
+    return json({ sessions: rows.results.map((row) => row.id) });
+  }
+  if (url.pathname !== "/events" || request.method !== "POST") {
+    return fail(404, "NOT_FOUND", "Recurso interno não encontrado.");
+  }
+  try {
+    const { value, file } = await bridgePayload(request);
+    const connectionId = bridgeConnection(value);
+    const type = value.type;
+    if (!connectionId || !["message", "status", "connection"].includes(String(type))) {
+      throw new IntegrationInputError("INVALID_BAILEYS_EVENT", "O evento interno é inválido.");
+    }
+    const connection = await db.prepare(
+      `SELECT id, workspace_id, waba_id, phone_number_id, display_phone, provider, status
+       FROM whatsapp_connections WHERE id = ?1 AND provider = 'baileys' LIMIT 1`,
+    ).bind(connectionId).first<ConnectionRow>();
+    if (!connection) return fail(404, "WHATSAPP_CONNECTION_NOT_FOUND", "A conexão não existe.");
+    const receivedAt = new Date().toISOString();
+    let event: IntegrationEvent;
+    let storedKind: string;
+
+    if (type === "message") {
+      const rawMessageId = validBridgeString(value.messageId, 300);
+      const from = validBridgeString(value.from, 20);
+      const timestamp = validBridgeString(value.timestamp, 64);
+      const messageType = validBridgeString(value.messageType, 20);
+      const text = value.text === null || value.text === undefined ? null : validBridgeString(value.text, 4_096);
+      if (!rawMessageId || !from || !/^55\d{10,11}$/.test(from) || !timestamp
+        || !Number.isFinite(new Date(timestamp).getTime()) || !messageType
+        || !["text", "image", "audio", "unsupported"].includes(messageType)) {
+        throw new IntegrationInputError("INVALID_BAILEYS_MESSAGE", "A mensagem interna é inválida.");
+      }
+      if (messageType === "text" && !text) {
+        throw new IntegrationInputError("INVALID_BAILEYS_MESSAGE", "A mensagem interna é inválida.");
+      }
+      const entityId = `${connectionId}:${rawMessageId}`;
+      let media: WhatsAppMessageEvent["media"] = null;
+      let mediaKey: string | null = null;
+      if (messageType === "image" || messageType === "audio") {
+        const mimeType = file?.type.toLowerCase() ?? "";
+        const limit = whatsAppMediaLimit(messageType, mimeType);
+        if (!file || !limit || file.size > limit) {
+          throw new IntegrationInputError("INVALID_BAILEYS_MEDIA", "A mídia recebida é inválida.");
+        }
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!hasWhatsAppMediaSignature(bytes.subarray(0, 64), mimeType)) {
+          throw new IntegrationInputError("INVALID_BAILEYS_MEDIA", "A assinatura da mídia é inválida.");
+        }
+        const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (byte) =>
+          byte.toString(16).padStart(2, "0")
+        ).join("");
+        mediaKey = `workspace/${connection.workspace_id}/messages/${crypto.randomUUID()}/inbound`;
+        if (!env.MEDIA) throw new AuthConfigurationError("O binding R2 MEDIA não está configurado.");
+        await env.MEDIA.put(mediaKey, bytes, {
+          httpMetadata: { contentType: mimeType },
+          customMetadata: { sha256, source: "baileys" },
+        });
+        media = { id: entityId, mimeType, sha256, caption: messageType === "image" ? text : null };
+      } else if (file) {
+        throw new IntegrationInputError("INVALID_BAILEYS_MEDIA", "A mensagem não aceita mídia.");
+      }
+      try {
+        const persisted = await persistWhatsAppInbound(db, {
+          entityId,
+          from,
+          timestamp,
+          messageType,
+          text,
+          media,
+        }, connection.workspace_id, mediaKey);
+        if (!persisted.inserted && mediaKey && env.MEDIA) await env.MEDIA.delete(mediaKey);
+      } catch (error) {
+        if (mediaKey && env.MEDIA) await env.MEDIA.delete(mediaKey);
+        throw error;
+      }
+      event = {
+        provider: "baileys",
+        eventKey: `baileys:message:${entityId}`,
+        workspaceId: connection.workspace_id,
+        kind: "baileys.message.received",
+        entityId,
+        receivedAt,
+      };
+      storedKind = event.kind;
+    } else if (type === "status") {
+      const rawMessageId = validBridgeString(value.messageId, 300);
+      const status = validBridgeString(value.status, 20);
+      const timestamp = validBridgeString(value.timestamp, 64);
+      if (!rawMessageId || !status || !timestamp
+        || !["sent", "delivered", "read", "failed"].includes(status)
+        || !Number.isFinite(new Date(timestamp).getTime())) {
+        throw new IntegrationInputError("INVALID_BAILEYS_STATUS", "O recibo interno é inválido.");
+      }
+      const entityId = `${connectionId}:${rawMessageId}`;
+      event = {
+        provider: "baileys",
+        eventKey: `baileys:status:${entityId}:${status}:${timestamp}`,
+        workspaceId: connection.workspace_id,
+        kind: "baileys.status.updated",
+        entityId,
+        receivedAt,
+      };
+      storedKind = `${event.kind}:${status}`;
+    } else {
+      const status = validBridgeString(value.status, 20);
+      const displayPhone = validBridgeString(value.displayPhone, 32) ?? "";
+      if (!status || !["pending", "connected", "reconnecting", "failed", "logged_out"].includes(status)) {
+        throw new IntegrationInputError("INVALID_BAILEYS_CONNECTION", "O estado interno é inválido.");
+      }
+      const disconnectCode = Number(value.disconnectCode);
+      if (status === "reconnecting" && Number.isInteger(disconnectCode) && disconnectCode >= 100 && disconnectCode <= 599) {
+        console.warn(JSON.stringify({ event: "baileys_connection_closed", code: disconnectCode }));
+      }
+      if (status === "connected") await activateBaileysConnection(db, connection, displayPhone);
+      if (status === "failed" || status === "logged_out") {
+        await db.batch([
+          db.prepare(
+            `UPDATE whatsapp_connections SET status = ?1, updated_at = unixepoch() * 1000 WHERE id = ?2`,
+          ).bind(status === "logged_out" ? "disconnected" : "failed", connectionId),
+          db.prepare(
+            "UPDATE bots SET status = 'paused', updated_at = unixepoch() * 1000 WHERE workspace_id = ?1",
+          ).bind(connection.workspace_id),
+        ]);
+      }
+      event = {
+        provider: "baileys",
+        eventKey: `baileys:connection:${connectionId}:${status}:${Date.now()}`,
+        workspaceId: connection.workspace_id,
+        kind: "baileys.connection.updated",
+        entityId: connectionId,
+        receivedAt,
+      };
+      storedKind = `${event.kind}:${status}`;
+    }
+    const state = await persistWebhookEvent(db, event, connection.workspace_id, storedKind);
+    if (state === "received" || state === "failed") await enqueueEvents(db, eventQueue(env), [event]);
+    return json({ accepted: true });
+  } catch (error) {
+    if (error instanceof IntegrationInputError) return fail(400, error.code, error.message);
+    console.error(JSON.stringify({ event: "baileys_internal_event_failed", name: error instanceof Error ? error.name : "unknown" }));
+    return fail(500, "INTERNAL_ERROR", "O evento interno não foi persistido.");
+  }
+}
+
 const PRIVATE_ROUTES = new Set([
+  "/api/whatsapp/connect/start",
+  "/api/whatsapp/connect/status",
+  "/api/whatsapp/connect/complete",
+  "/api/whatsapp/connect/disconnect",
   "/api/meta/connect/start",
   "/api/meta/connect/complete",
   "/api/meta/connect/disconnect",
@@ -1220,6 +1741,10 @@ export async function handleIntegrationHttp(request: Request, env: Env): Promise
   try {
     if (path === "/webhooks/meta") return await metaWebhook(request, env);
     if (path === "/webhooks/asaas") return await asaasWebhook(request, env);
+    if (path === "/api/whatsapp/connect/start") return await startWhatsAppConnection(request, env);
+    if (path === "/api/whatsapp/connect/status") return await whatsappConnectionStatus(request, env);
+    if (path === "/api/whatsapp/connect/complete") return await completeWhatsAppConnection(request, env);
+    if (path === "/api/whatsapp/connect/disconnect") return await disconnectWhatsApp(request, env);
     if (path === "/api/meta/connect/start") return await startMetaConnection(request, env);
     if (path === "/api/meta/connect/complete") return await completeMetaConnection(request, env);
     if (path === "/api/meta/connect/disconnect") return await disconnectMeta(request, env);
@@ -1236,7 +1761,7 @@ export async function handleIntegrationHttp(request: Request, env: Env): Promise
     if (error instanceof AuthConfigurationError) {
       return fail(503, "SERVICE_NOT_CONFIGURED", "O serviço ainda não está configurado.");
     }
-    if (error instanceof MetaApiError || error instanceof AsaasApiError) {
+    if (error instanceof MetaApiError || error instanceof AsaasApiError || error instanceof WhatsAppTransportError) {
       return fail(502, "PROVIDER_ERROR", "O provedor não concluiu a solicitação.");
     }
     console.error(JSON.stringify({ event: "integration_http_error", name: error instanceof Error ? error.name : "unknown" }));
@@ -1253,7 +1778,7 @@ function integrationEvent(value: unknown): IntegrationEvent | null {
   const entityId = boundedString(value.entityId, 512);
   const receivedAt = boundedString(value.receivedAt, 64);
   if (
-    (provider !== "meta" && provider !== "asaas")
+    (provider !== "meta" && provider !== "baileys" && provider !== "asaas")
     || typeof kind !== "string" || !INTEGRATION_KINDS.has(kind as IntegrationEvent["kind"])
     || !eventKey || !workspaceId || !entityId || !receivedAt
     || !Number.isFinite(new Date(receivedAt).getTime())
@@ -1307,7 +1832,7 @@ function statusFromStoredKind(storedKind: string): string | null {
   return separator < 0 ? null : storedKind.slice(separator + 1);
 }
 
-async function processMetaStatus(db: Database, event: IntegrationEvent, storedKind: string): Promise<void> {
+async function processWhatsAppStatus(db: Database, event: IntegrationEvent, storedKind: string): Promise<void> {
   const status = statusFromStoredKind(storedKind);
   if (!status || !["sent", "delivered", "read", "failed", "deleted", "unknown"].includes(status)) return;
   if (status === "deleted" || status === "unknown") return;
@@ -1394,6 +1919,19 @@ async function addUsageOnce(
   ]);
 }
 
+async function recordAgentUsage(
+  db: Database,
+  event: IntegrationEvent,
+  result: AgentRunResult,
+): Promise<void> {
+  await addUsageOnce(db, event.workspaceId!, `usage-openai:${event.entityId}`, {
+    input: result.usage.inputTokens,
+    output: result.usage.outputTokens,
+    searches: result.usage.fileSearchCalls,
+    cost: result.usage.costMicrosUsd,
+  });
+}
+
 function storedAgentResult(value: string | null): AgentRunResult | null {
   if (!value) return null;
   let parsed: unknown;
@@ -1406,6 +1944,7 @@ function storedAgentResult(value: string | null): AgentRunResult | null {
   const decision = parsed.decision;
   const usage = parsed.usage;
   const captured = Array.isArray(decision.capturedAnswers) ? decision.capturedAnswers : [];
+  const productIds = Array.isArray(decision.productIds) ? decision.productIds : [];
   if (
     !["reply", "handoff", "ignore"].includes(String(decision.action))
     || (decision.replyText !== null && typeof decision.replyText !== "string")
@@ -1413,6 +1952,10 @@ function storedAgentResult(value: string | null): AgentRunResult | null {
     || !["new", "collecting", "qualified", "handoff"].includes(String(decision.qualificationStage))
     || captured.length > 3
     || captured.some((item) => !isRecord(item) || !/^q[1-3]$/.test(String(item.questionId)) || typeof item.value !== "string")
+    || productIds.length > 3
+    || productIds.some((id) => typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id))
+    || new Set(productIds).size !== productIds.length
+    || typeof decision.replyAsAudio !== "boolean"
     || (decision.summary !== null && typeof decision.summary !== "string")
     || !Array.isArray(parsed.sources) || parsed.sources.some((source) => typeof source !== "string")
     || typeof parsed.model !== "string"
@@ -1500,12 +2043,13 @@ async function reserveAiReply(
 
 async function releaseAiReply(db: Database, workspaceId: string, eventId: string): Promise<void> {
   const marker = `usage:${eventId}`;
-  const metadata = await db.prepare(
+  const reservation = await db.prepare(
     "SELECT metadata FROM audit_events WHERE id = ?1 AND workspace_id = ?2 LIMIT 1",
-  ).bind(marker, workspaceId).first<string>("metadata");
+  ).bind(marker, workspaceId).first<{ metadata: string }>();
+  if (!reservation) return;
   let month = new Date().toISOString().slice(0, 7);
   try {
-    const value = JSON.parse(metadata ?? "{}") as unknown;
+    const value = JSON.parse(reservation.metadata) as unknown;
     if (isRecord(value) && typeof value.month === "string" && /^\d{4}-\d{2}$/.test(value.month)) {
       month = value.month;
     }
@@ -1552,15 +2096,13 @@ async function saveLead(
   ).bind(crypto.randomUUID(), workspaceId, row.conversation_id, stage, JSON.stringify(answers), summary).run();
 }
 
-async function sendMetaReply(
+async function sendWhatsAppReply(
   db: Database,
   env: Env,
   event: IntegrationEvent,
   row: InboundRow,
   text: string,
 ): Promise<boolean> {
-  const apiVersion = required(env, "META_GRAPH_VERSION");
-  const token = required(env, "META_SYSTEM_USER_TOKEN");
   const disclosure = row.disclosure_sent_at === null
     ? `Sou o assistente virtual da ${row.company_name}, operado com IA. Posso errar. Não envie senhas ou dados de cartão. Digite HUMANO para falar com uma pessoa. Privacidade: ${row.privacy_url ?? new URL("/privacidade", required(env, "APP_BASE_URL")).toString()}\n\n`
     : "";
@@ -1637,19 +2179,22 @@ async function sendMetaReply(
     return false;
   }
 
-  let sent: Awaited<ReturnType<typeof sendWhatsAppText>>;
+  let sent: Awaited<ReturnType<typeof sendWhatsAppTextTransport>>;
   try {
-    sent = await sendWhatsAppText({
-      apiVersion,
-      phoneNumberId: row.phone_number_id,
-      accessToken: token,
+    sent = await sendWhatsAppTextTransport({
+      env,
+      connection: {
+        id: row.connection_id,
+        provider: row.provider,
+        phoneNumberId: row.phone_number_id,
+      },
       to: row.contact_id,
       text: body,
       lastInboundAt: row.last_inbound_at ?? row.provider_timestamp ?? Date.now(),
       replyToMessageId: event.entityId,
     });
   } catch (error) {
-    const status = error instanceof MetaApiError && error.outcome === "unknown" ? "send_unknown" : "failed";
+    const status = error instanceof WhatsAppTransportError && error.outcome === "unknown" ? "send_unknown" : "failed";
     await db.batch([
       db.prepare(
         `UPDATE messages SET status = ?1, updated_at = unixepoch() * 1000 WHERE id = ?2`,
@@ -1693,7 +2238,7 @@ async function sendMetaReply(
   }
 
   const accounting = await Promise.allSettled([
-    addUsageOnce(db, event.workspaceId!, `usage-meta:${event.entityId}`, { meta: 1 }),
+    addUsageOnce(db, event.workspaceId!, `usage-whatsapp:${event.entityId}`, { meta: 1 }),
     recordAudit(
       db,
       event.workspaceId!,
@@ -1709,20 +2254,476 @@ async function sendMetaReply(
   return true;
 }
 
-async function processMetaInbound(db: Database, env: Env, event: IntegrationEvent): Promise<void> {
+async function sendWhatsAppMediaReply(
+  db: Database,
+  env: Env,
+  event: IntegrationEvent,
+  row: InboundRow,
+  input: {
+    suffix: string;
+    type: "image" | "audio";
+    body: string;
+    file: Blob;
+    mediaKey?: string;
+    caption?: string;
+    voice?: boolean;
+    markAudioDisclosure?: boolean;
+    ephemeralMedia?: boolean;
+  },
+): Promise<boolean> {
+  const localId = `out:${row.message_id}:${input.suffix}`;
+  const inserted = await db.prepare(
+    `INSERT INTO messages
+       (id, workspace_id, conversation_id, direction, type, body, media_key, media_type,
+        status, content_expires_at)
+     SELECT ?1, ?2, ?3, 'outbound', ?4, ?5, ?6, ?7, 'pending', ?8
+     FROM conversations c WHERE c.id = ?3 AND c.workspace_id = ?2
+       AND c.mode = 'bot' AND c.opted_out_at IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM messages newer WHERE newer.workspace_id = ?2
+           AND newer.conversation_id = ?3 AND newer.direction = 'inbound'
+           AND newer.status = 'received' AND (
+             coalesce(newer.provider_timestamp, newer.created_at) > ?9
+             OR (coalesce(newer.provider_timestamp, newer.created_at) = ?9
+               AND newer.created_at > ?10)
+           )
+       )
+     ON CONFLICT(id) DO NOTHING`,
+  ).bind(
+    localId,
+    event.workspaceId,
+    row.conversation_id,
+    input.type,
+    input.body.slice(0, 4_096),
+    input.mediaKey ?? null,
+    input.file.type,
+    Date.now() + DAY_MS,
+    row.provider_timestamp ?? row.message_created_at,
+    row.message_created_at,
+  ).run();
+  if (inserted.meta.changes !== 1) {
+    const existing = await db.prepare(
+      "SELECT status FROM messages WHERE id = ?1 AND workspace_id = ?2 LIMIT 1",
+    ).bind(localId, event.workspaceId).first<string>("status");
+    if (["sent", "delivered", "read"].includes(existing ?? "")) return true;
+    if (!existing) {
+      if (input.ephemeralMedia && input.mediaKey && env.MEDIA) await env.MEDIA.delete(input.mediaKey);
+      return false;
+    }
+    if (existing === "pending") {
+      await db.batch([
+        db.prepare(
+          `UPDATE messages SET status = 'send_unknown', updated_at = unixepoch() * 1000
+           WHERE id = ?1 AND workspace_id = ?2 AND status = 'pending'`,
+        ).bind(localId, event.workspaceId),
+        db.prepare(
+          `UPDATE conversations SET mode = 'human', updated_at = unixepoch() * 1000
+           WHERE id = ?1 AND workspace_id = ?2`,
+        ).bind(row.conversation_id, event.workspaceId),
+      ]);
+    }
+    return false;
+  }
+
+  const stillAllowed = await db.prepare(
+    `SELECT 1 AS allowed FROM messages outbound
+     JOIN conversations c ON c.id = outbound.conversation_id AND c.workspace_id = outbound.workspace_id
+     WHERE outbound.id = ?1 AND outbound.workspace_id = ?2 AND outbound.status = 'pending'
+       AND c.mode = 'bot' AND c.opted_out_at IS NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM messages newer WHERE newer.workspace_id = outbound.workspace_id
+           AND newer.conversation_id = outbound.conversation_id AND newer.direction = 'inbound'
+           AND newer.status = 'received' AND (
+             coalesce(newer.provider_timestamp, newer.created_at) > ?3
+             OR (coalesce(newer.provider_timestamp, newer.created_at) = ?3
+               AND newer.created_at > ?4)
+           )
+       ) LIMIT 1`,
+  ).bind(
+    localId,
+    event.workspaceId,
+    row.provider_timestamp ?? row.message_created_at,
+    row.message_created_at,
+  ).first<number>("allowed");
+  if (!stillAllowed) {
+    await db.prepare(
+      "UPDATE messages SET status = 'ignored', updated_at = unixepoch() * 1000 WHERE id = ?1 AND status = 'pending'",
+    ).bind(localId).run();
+    return false;
+  }
+
+  let sent: Awaited<ReturnType<typeof sendWhatsAppMediaTransport>>;
+  try {
+    sent = await sendWhatsAppMediaTransport({
+      env,
+      connection: {
+        id: row.connection_id,
+        provider: row.provider,
+        phoneNumberId: row.phone_number_id,
+      },
+      to: row.contact_id,
+      lastInboundAt: row.last_inbound_at ?? row.provider_timestamp ?? Date.now(),
+      replyToMessageId: event.entityId,
+      ...(input.type === "image"
+        ? { type: "image" as const, file: input.file, caption: input.caption }
+        : { type: "audio" as const, file: input.file, voice: input.voice }),
+    });
+  } catch (error) {
+    const status = error instanceof WhatsAppTransportError && error.outcome === "unknown" ? "send_unknown" : "failed";
+    await db.batch([
+      db.prepare(
+        "UPDATE messages SET status = ?1, updated_at = unixepoch() * 1000 WHERE id = ?2",
+      ).bind(status, localId),
+      db.prepare(
+        `UPDATE conversations SET mode = 'human', updated_at = unixepoch() * 1000
+         WHERE id = ?1 AND workspace_id = ?2`,
+      ).bind(row.conversation_id, event.workspaceId),
+    ]);
+    return false;
+  }
+
+  try {
+    await db.batch([
+      db.prepare(
+        `UPDATE messages SET meta_message_id = ?1, provider_media_id = ?2, status = 'sent',
+         provider_timestamp = ?3, updated_at = ?3 WHERE id = ?4 AND status = 'pending'`,
+      ).bind(sent.messageId, sent.mediaId, Date.now(), localId),
+      db.prepare(
+        `UPDATE conversations SET audio_disclosure_sent_at = CASE
+           WHEN ?1 = 1 THEN coalesce(audio_disclosure_sent_at, ?2) ELSE audio_disclosure_sent_at END,
+         updated_at = unixepoch() * 1000 WHERE id = ?3 AND workspace_id = ?4`,
+      ).bind(input.markAudioDisclosure ? 1 : 0, Date.now(), row.conversation_id, event.workspaceId),
+    ]);
+  } catch {
+    console.error(JSON.stringify({ event: "agent_media_persistence_unknown" }));
+    await db.batch([
+      db.prepare(
+        `UPDATE messages SET status = 'send_unknown', updated_at = unixepoch() * 1000
+         WHERE id = ?1 AND status = 'pending'`,
+      ).bind(localId),
+      db.prepare(
+        `UPDATE conversations SET mode = 'human', updated_at = unixepoch() * 1000
+         WHERE id = ?1 AND workspace_id = ?2`,
+      ).bind(row.conversation_id, event.workspaceId),
+    ]);
+    return false;
+  }
+  await addUsageOnce(db, event.workspaceId!, `usage-whatsapp:${event.entityId}:${input.suffix}`, { meta: 1 });
+  return true;
+}
+
+async function r2MessageBlob(env: Env, key: string, mediaType: string): Promise<Blob> {
+  if (!env.MEDIA) throw new AuthConfigurationError("O binding R2 MEDIA não está configurado.");
+  const object = await env.MEDIA.get(key);
+  if (!object) throw new Error("message_media_missing");
+  return new Blob([await object.arrayBuffer()], { type: mediaType });
+}
+
+async function cacheInboundMedia(
+  db: Database,
+  env: Env,
+  event: IntegrationEvent,
+  row: InboundRow,
+): Promise<Blob | null> {
+  if (row.message_type !== "image" && row.message_type !== "audio") return null;
+  if (!env.MEDIA) throw new AuthConfigurationError("O binding R2 MEDIA não está configurado.");
+  let file: Blob;
+  if (row.media_key && row.media_type) {
+    file = await r2MessageBlob(env, row.media_key, row.media_type);
+  } else {
+    if (row.provider === "baileys") {
+      throw new IntegrationInputError("INVALID_BAILEYS_MEDIA", "A mídia recebida não foi persistida.");
+    }
+    if (!row.provider_media_id || !row.provider_media_sha256 || !row.media_type) {
+      throw new IntegrationInputError("INVALID_META_MEDIA", "A mídia recebida não possui metadados válidos.");
+    }
+    const downloaded = await downloadWhatsAppMedia({
+      apiVersion: required(env, "META_GRAPH_VERSION"),
+      phoneNumberId: row.phone_number_id,
+      accessToken: required(env, "META_SYSTEM_USER_TOKEN"),
+      type: row.message_type,
+      media: {
+        id: row.provider_media_id,
+        mimeType: row.media_type,
+        sha256: row.provider_media_sha256,
+        caption: row.message_type === "image" ? row.body : null,
+      },
+    });
+    file = downloaded.file;
+    const key = `workspace/${event.workspaceId}/messages/${row.message_id}/inbound`;
+    await env.MEDIA.put(key, await file.arrayBuffer(), {
+      httpMetadata: { contentType: downloaded.mimeType },
+      customMetadata: { sha256: downloaded.sha256, source: "meta" },
+    });
+    let saved: D1Result<unknown>;
+    try {
+      saved = await db.prepare(
+        `UPDATE messages SET media_key = ?1, media_type = ?2, updated_at = unixepoch() * 1000
+         WHERE id = ?3 AND workspace_id = ?4 AND media_key IS NULL`,
+      ).bind(key, downloaded.mimeType, row.message_id, event.workspaceId).run();
+    } catch (error) {
+      await env.MEDIA.delete(key);
+      throw error;
+    }
+    if (saved.meta.changes !== 1) {
+      await env.MEDIA.delete(key);
+      const current = await db.prepare(
+        "SELECT media_key, media_type FROM messages WHERE id = ?1 AND workspace_id = ?2",
+      ).bind(row.message_id, event.workspaceId).first<{ media_key: string | null; media_type: string | null }>();
+      if (!current?.media_key || !current.media_type) throw new Error("message_media_persistence_failed");
+      row.media_key = current.media_key;
+      row.media_type = current.media_type;
+      file = await r2MessageBlob(env, current.media_key, current.media_type);
+    } else {
+      row.media_key = key;
+      row.media_type = downloaded.mimeType;
+    }
+  }
+
+  return file;
+}
+
+async function prepareInboundMedia(
+  db: Database,
+  env: Env,
+  event: IntegrationEvent,
+  row: InboundRow,
+  file: Blob | null,
+): Promise<Blob | null> {
+  if (row.message_type !== "image" && row.message_type !== "audio") return null;
+  if (!file) throw new Error("message_media_missing");
+  if (row.message_type === "audio" && !row.body) {
+    const transcription = await transcribeAudio(env, { file, fileName: `whatsapp-${row.message_id}` });
+    row.body = transcription.text;
+    await db.prepare(
+      `UPDATE messages SET body = ?1, updated_at = unixepoch() * 1000
+       WHERE id = ?2 AND workspace_id = ?3`,
+    ).bind(row.body, row.message_id, event.workspaceId).run();
+    await recordAudit(
+      db,
+      event.workspaceId!,
+      "message.audio.transcribed",
+      { conversationId: row.conversation_id, model: transcription.model },
+      null,
+      `transcription:${event.entityId}`,
+    );
+  } else if (row.message_type === "image" && !row.body) {
+    row.body = "Imagem enviada pelo cliente.";
+    await db.prepare(
+      `UPDATE messages SET body = ?1, updated_at = unixepoch() * 1000
+       WHERE id = ?2 AND workspace_id = ?3`,
+    ).bind(row.body, row.message_id, event.workspaceId).run();
+  }
+  return file;
+}
+
+function explicitlyRequestsAudio(text: string | null): boolean {
+  return Boolean(text && /\b(?:responda|responder|mande|manda|envie|envia|quero)(?:\s+\S+){0,4}\s+(?:em\s+)?(?:áudio|audio|voz)\b/iu.test(text));
+}
+
+async function currentSelectedProducts(
+  db: Database,
+  workspaceId: string,
+  productIds: string[],
+): Promise<CatalogRow[]> {
+  if (!productIds.length) return [];
+  const byId = new Map((await workspaceCatalog(db, workspaceId))
+    .map((product) => [product.id, product]));
+  return productIds.flatMap((id) => {
+    const product = byId.get(id);
+    return product ? [product] : [];
+  }).slice(0, 3);
+}
+
+async function sendCatalogReplies(
+  db: Database,
+  env: Env,
+  event: IntegrationEvent,
+  row: InboundRow,
+  products: CatalogRow[],
+): Promise<void> {
+  if (!products.length) return;
+  if (!env.MEDIA) throw new AuthConfigurationError("O binding R2 MEDIA não está configurado.");
+  for (const selected of products) {
+    const product = await db.prepare(
+      `SELECT id, sku, name, description, price_cents, currency, options_json, available,
+         image_key, image_media_type FROM products
+       WHERE id = ?1 AND workspace_id = ?2 LIMIT 1`,
+    ).bind(selected.id, event.workspaceId).first<CatalogRow>();
+    if (!product) continue;
+    const extension = product.image_media_type === "image/png" ? "png" : "jpg";
+    const messageMediaKey = `workspace/${event.workspaceId}/messages/${row.message_id}/outbound-product-${product.id}.${extension}`;
+    const existingCopy = await env.MEDIA.get(messageMediaKey);
+    let file: Blob;
+    if (existingCopy) {
+      file = new Blob([await existingCopy.arrayBuffer()], { type: product.image_media_type });
+    } else {
+      const object = await env.MEDIA.get(product.image_key);
+      if (!object) throw new Error("product_image_missing");
+      const bytes = await object.arrayBuffer();
+      file = new Blob([bytes], { type: product.image_media_type });
+      await env.MEDIA.put(messageMediaKey, bytes, {
+        httpMetadata: { contentType: product.image_media_type },
+        customMetadata: { source: "catalog", productId: product.id },
+      });
+    }
+    let sent: boolean;
+    try {
+      sent = await sendWhatsAppMediaReply(db, env, event, row, {
+        suffix: `product:${product.id}`,
+        type: "image",
+        body: productCaption(product),
+        file,
+        mediaKey: messageMediaKey,
+        caption: productCaption(product),
+        ephemeralMedia: true,
+      });
+    } catch (error) {
+      const persisted = await db.prepare(
+        "SELECT 1 AS found FROM messages WHERE id = ?1 AND workspace_id = ?2 LIMIT 1",
+      ).bind(`out:${row.message_id}:product:${product.id}`, event.workspaceId).first<number>("found");
+      if (!persisted) await env.MEDIA.delete(messageMediaKey);
+      throw error;
+    }
+    if (!sent) return;
+  }
+}
+
+async function sendAudioReply(
+  db: Database,
+  env: Env,
+  event: IntegrationEvent,
+  row: InboundRow,
+  text: string,
+): Promise<boolean> {
+  if (row.audio_disclosure_sent_at === null) {
+    const disclosed = await sendWhatsAppReply(
+      db,
+      env,
+      event,
+      row,
+      row.disclosure_sent_at === null
+        ? "Vou responder por áudio. A voz a seguir é gerada por IA."
+        : "A voz da resposta a seguir é gerada por IA.",
+    );
+    if (!disclosed) return false;
+  }
+  if (!env.MEDIA) throw new AuthConfigurationError("O binding R2 MEDIA não está configurado.");
+  const localId = `out:${row.message_id}:audio`;
+  const existing = await db.prepare(
+    `SELECT status, media_key, media_type FROM messages
+     WHERE id = ?1 AND workspace_id = ?2 LIMIT 1`,
+  ).bind(localId, event.workspaceId).first<{
+    status: string;
+    media_key: string | null;
+    media_type: string | null;
+  }>();
+  if (["sent", "delivered", "read"].includes(existing?.status ?? "")) return true;
+
+  const key = existing?.media_key ?? `workspace/${event.workspaceId}/messages/${row.message_id}/outbound-audio.ogg`;
+  let file: Blob;
+  if (existing?.media_key && existing.media_type) {
+    file = await r2MessageBlob(env, existing.media_key, existing.media_type);
+  } else {
+    const speech = await synthesizeSpeech(env, text);
+    file = speech.file;
+    await env.MEDIA.put(key, await file.arrayBuffer(), {
+      httpMetadata: { contentType: speech.mimeType },
+      customMetadata: { model: speech.model, voice: speech.voice, source: "openai" },
+    });
+    try {
+      await recordAudit(
+        db,
+        event.workspaceId!,
+        "message.audio.synthesized",
+        { conversationId: row.conversation_id, model: speech.model, voice: speech.voice },
+        null,
+        `speech:${event.entityId}`,
+      );
+    } catch {
+      console.error(JSON.stringify({ event: "speech_audit_failed" }));
+    }
+  }
+  try {
+    return await sendWhatsAppMediaReply(db, env, event, row, {
+      suffix: "audio",
+      type: "audio",
+      body: text,
+      file,
+      mediaKey: key,
+      voice: true,
+      markAudioDisclosure: true,
+      ephemeralMedia: true,
+    });
+  } catch (error) {
+    const persisted = await db.prepare(
+      "SELECT 1 AS found FROM messages WHERE id = ?1 AND workspace_id = ?2 LIMIT 1",
+    ).bind(localId, event.workspaceId).first<number>("found");
+    if (!persisted) await env.MEDIA.delete(key);
+    throw error;
+  }
+}
+
+async function handleConsentCommand(
+  db: Database,
+  event: IntegrationEvent,
+  row: InboundRow,
+): Promise<boolean> {
+  const normalized = row.body?.trim() ?? "";
+  const optOut = /^(?:SAIR|PARAR|CANCELAR)[.! ]*$/iu.test(normalized);
+  const reOptIn = /^(?:VOLTAR|INICIAR ATENDIMENTO)[.! ]*$/iu.test(normalized);
+  if (!optOut && !reOptIn) return false;
+  const commandTimestamp = row.provider_timestamp ?? row.message_created_at;
+  const changed = reOptIn
+    ? await db.prepare(
+      `UPDATE conversations SET opted_out_at = NULL, mode = 'bot',
+       opt_in_source = 'whatsapp_reopt_in', opt_in_purpose = 'customer_service',
+       opt_in_version = 'mvp-2026-07-21', opt_in_at = ?3,
+       consent_provider_timestamp = ?3, consent_message_created_at = ?4,
+       updated_at = unixepoch() * 1000
+       WHERE id = ?1 AND workspace_id = ?2 AND (
+         consent_provider_timestamp IS NULL OR consent_provider_timestamp < ?3
+         OR (consent_provider_timestamp = ?3 AND coalesce(consent_message_created_at, 0) < ?4)
+       )`,
+    ).bind(row.conversation_id, event.workspaceId, commandTimestamp, row.message_created_at).run()
+    : await db.prepare(
+      `UPDATE conversations SET opted_out_at = ?3, mode = 'closed',
+       consent_provider_timestamp = ?3, consent_message_created_at = ?4,
+       updated_at = unixepoch() * 1000
+       WHERE id = ?1 AND workspace_id = ?2 AND (
+         consent_provider_timestamp IS NULL OR consent_provider_timestamp < ?3
+         OR (consent_provider_timestamp = ?3 AND coalesce(consent_message_created_at, 0) < ?4)
+       )`,
+    ).bind(row.conversation_id, event.workspaceId, commandTimestamp, row.message_created_at).run();
+  await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
+  if (changed.meta.changes === 1) {
+    await recordAudit(
+      db,
+      event.workspaceId!,
+      reOptIn ? "conversation.reopted_in" : "conversation.opted_out",
+      { conversationId: row.conversation_id, source: "whatsapp" },
+      null,
+      `${reOptIn ? "reopt-in" : "opt-out"}:${event.entityId}`,
+    );
+  }
+  return true;
+}
+
+async function processWhatsAppInbound(db: Database, env: Env, event: IntegrationEvent): Promise<void> {
   const row = await db.prepare(
     `SELECT m.id AS message_id, m.created_at AS message_created_at,
        CASE WHEN m.content_expires_at IS NULL OR m.content_expires_at > unixepoch() * 1000
          THEN m.body ELSE NULL END AS body,
-       m.content_expires_at, m.type AS message_type,
+       m.content_expires_at, m.type AS message_type, m.provider_media_id, m.provider_media_sha256,
+       m.media_key, m.media_type,
        m.provider_timestamp, c.id AS conversation_id, c.wa_contact_id AS contact_id,
-       c.mode, c.opted_out_at, c.disclosure_sent_at, c.last_inbound_at,
+       c.mode, c.opted_out_at, c.disclosure_sent_at, c.audio_disclosure_sent_at, c.last_inbound_at,
        w.status AS workspace_status, w.plan_code, w.trial_ends_at,
        owner.email AS owner_email, owner.email_verified AS owner_email_verified,
        b.name AS bot_name, b.company_name, b.business_description, b.tone,
        b.instructions, b.qualification_questions_json AS questions_json,
        b.privacy_url, b.vector_store_id, b.status AS bot_status,
-       wc.phone_number_id
+       wc.id AS connection_id, wc.provider, wc.phone_number_id
      FROM messages m
      JOIN conversations c ON c.id = m.conversation_id AND c.workspace_id = m.workspace_id
      JOIN workspaces w ON w.id = m.workspace_id
@@ -1732,6 +2733,9 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
      WHERE m.workspace_id = ?1 AND m.meta_message_id = ?2 AND m.direction = 'inbound' LIMIT 1`,
   ).bind(event.workspaceId, event.entityId).first<InboundRow>();
   if (!row) throw new Error("inbound_dependency_missing");
+
+  const recoveredResult = await persistedAgentResult(db, event);
+  if (recoveredResult) await recordAgentUsage(db, event, recoveredResult);
 
   if (row.content_expires_at !== null && row.content_expires_at <= Date.now()) {
     await db.prepare(
@@ -1759,58 +2763,7 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
     return;
   }
 
-  const normalizedCommand = row.body?.trim() ?? "";
-  const optOutRequested = /^(?:SAIR|PARAR|CANCELAR)[.! ]*$/iu.test(normalizedCommand);
-  const reOptInRequested = /^(?:VOLTAR|INICIAR ATENDIMENTO)[.! ]*$/iu.test(normalizedCommand);
-  const commandTimestamp = row.provider_timestamp ?? row.message_created_at;
-  if (reOptInRequested) {
-    const changed = await db.prepare(
-      `UPDATE conversations SET opted_out_at = NULL, mode = 'bot',
-       opt_in_source = 'whatsapp_reopt_in', opt_in_purpose = 'customer_service',
-       opt_in_version = 'mvp-2026-07-21', opt_in_at = ?3,
-       consent_provider_timestamp = ?3, consent_message_created_at = ?4,
-       updated_at = unixepoch() * 1000
-       WHERE id = ?1 AND workspace_id = ?2 AND (
-         consent_provider_timestamp IS NULL OR consent_provider_timestamp < ?3
-         OR (consent_provider_timestamp = ?3 AND coalesce(consent_message_created_at, 0) < ?4)
-       )`,
-    ).bind(row.conversation_id, event.workspaceId, commandTimestamp, row.message_created_at).run();
-    await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
-    if (changed.meta.changes === 1) {
-      await recordAudit(
-        db,
-        event.workspaceId!,
-        "conversation.reopted_in",
-        { conversationId: row.conversation_id, source: "whatsapp" },
-        null,
-        `reopt-in:${event.entityId}`,
-      );
-    }
-    return;
-  }
-  if (optOutRequested) {
-    const changed = await db.prepare(
-      `UPDATE conversations SET opted_out_at = ?3, mode = 'closed',
-       consent_provider_timestamp = ?3, consent_message_created_at = ?4,
-       updated_at = unixepoch() * 1000
-       WHERE id = ?1 AND workspace_id = ?2 AND (
-         consent_provider_timestamp IS NULL OR consent_provider_timestamp < ?3
-         OR (consent_provider_timestamp = ?3 AND coalesce(consent_message_created_at, 0) < ?4)
-       )`,
-    ).bind(row.conversation_id, event.workspaceId, commandTimestamp, row.message_created_at).run();
-    await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
-    if (changed.meta.changes === 1) {
-      await recordAudit(
-        db,
-        event.workspaceId!,
-        "conversation.opted_out",
-        { conversationId: row.conversation_id, source: "whatsapp" },
-        null,
-        `opt-out:${event.entityId}`,
-      );
-    }
-    return;
-  }
+  if (await handleConsentCommand(db, event, row)) return;
 
   const currentConversation = await db.prepare(
     "SELECT mode, opted_out_at FROM conversations WHERE id = ?1 AND workspace_id = ?2 LIMIT 1",
@@ -1825,6 +2778,8 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
     await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
     return;
   }
+
+  const cachedInboundMedia = await cacheInboundMedia(db, env, event, row);
 
   const newerInbound = await db.prepare(
     `SELECT 1 AS found FROM messages WHERE workspace_id = ?1 AND conversation_id = ?2
@@ -1844,19 +2799,29 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
     return;
   }
 
-  const routed = routeInboundMessage(
-    { messageType: row.message_type === "unsupported" ? "unsupported" : "text", text: row.body },
-    row.mode,
-  );
-  if (routed.action === "ignore") {
+  if (row.mode === "human") {
     await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
     return;
   }
-  if (routed.action === "handoff") {
-    await automaticHandoff(db, event.workspaceId!, row.conversation_id, routed.reason, event.entityId);
+  if (!["text", "image", "audio"].includes(row.message_type)) {
+    await automaticHandoff(db, event.workspaceId!, row.conversation_id, "unsupported_media", event.entityId);
     return;
   }
-  if (row.mode === "closed") {
+  if (row.message_type === "audio" && (!row.media_type || !supportsAudioTranscription(row.media_type))) {
+    await automaticHandoff(db, event.workspaceId!, row.conversation_id, "unsupported_audio_format", event.entityId);
+    return;
+  }
+  if (row.message_type === "text") {
+    const routed = routeInboundMessage({ messageType: "text", text: row.body }, row.mode);
+    if (routed.action === "handoff") {
+      await automaticHandoff(db, event.workspaceId!, row.conversation_id, routed.reason, event.entityId);
+      return;
+    }
+  } else if (row.body && /\bHUMANO\b/iu.test(row.body)) {
+    await automaticHandoff(db, event.workspaceId!, row.conversation_id, "human_requested", event.entityId);
+    return;
+  }
+  if (row.mode === "closed" && row.message_type === "text") {
     await db.prepare(
       `UPDATE conversations SET mode = 'bot', updated_at = unixepoch() * 1000
        WHERE id = ?1 AND workspace_id = ?2`,
@@ -1888,9 +2853,30 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
     return;
   }
 
+  const inboundMedia = await prepareInboundMedia(db, env, event, row, cachedInboundMedia);
+  if (await handleConsentCommand(db, event, row)) {
+    await releaseAiReply(db, event.workspaceId!, event.entityId);
+    return;
+  }
+  if (row.message_type !== "text") {
+    const routed = routeInboundMessage({ messageType: row.message_type, text: row.body }, row.mode);
+    if (routed.action === "handoff") {
+      await releaseAiReply(db, event.workspaceId!, event.entityId);
+      await automaticHandoff(db, event.workspaceId!, row.conversation_id, routed.reason, event.entityId);
+      return;
+    }
+    if (row.mode === "closed") {
+      await db.prepare(
+        `UPDATE conversations SET mode = 'bot', updated_at = unixepoch() * 1000
+         WHERE id = ?1 AND workspace_id = ?2`,
+      ).bind(row.conversation_id, event.workspaceId).run();
+    }
+  }
+
   const historyRows = (await db.prepare(
-    `SELECT direction, body FROM messages WHERE workspace_id = ?1 AND conversation_id = ?2
-       AND type = 'text' AND body IS NOT NULL AND status NOT IN ('failed', 'send_unknown', 'ignored')
+    `SELECT id, direction, type, body FROM messages WHERE workspace_id = ?1 AND conversation_id = ?2
+       AND type IN ('text', 'image', 'audio') AND body IS NOT NULL
+       AND status NOT IN ('failed', 'send_unknown', 'ignored')
        AND (content_expires_at IS NULL OR content_expires_at > unixepoch() * 1000)
        AND (coalesce(provider_timestamp, created_at) < ?3
          OR (coalesce(provider_timestamp, created_at) = ?3 AND created_at <= ?4))
@@ -1900,11 +2886,18 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
     row.conversation_id,
     row.provider_timestamp ?? row.message_created_at,
     row.message_created_at,
-  ).all<{ direction: "inbound" | "outbound"; body: string }>()).results.reverse();
+  ).all<{ id: string; direction: "inbound" | "outbound"; type: string; body: string }>()).results.reverse();
   const history: AgentMessage[] = historyRows.map((item) => ({
     role: item.direction === "inbound" ? "user" : "assistant",
     text: item.body,
   }));
+  if (row.message_type === "image" && inboundMedia) {
+    const currentIndex = historyRows.findIndex((item) => item.id === row.message_id);
+    if (currentIndex >= 0) {
+      history[currentIndex].image = { dataUrl: await blobDataUrl(inboundMedia), detail: "auto" };
+    }
+  }
+  const catalog = await workspaceCatalog(db, event.workspaceId!);
   let result = await persistedAgentResult(db, event);
   if (!result) {
     result = await runAgentDecision(env, {
@@ -1917,17 +2910,13 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
         qualificationQuestions: parseQuestions(row.questions_json),
       },
       messages: history,
+      catalog: catalog.map(agentCatalogItem),
       vectorStoreId: row.vector_store_id,
       safetyIdentity: row.contact_id,
     });
     result = await persistAgentResult(db, event, result);
   }
-  await addUsageOnce(db, event.workspaceId!, `usage-openai:${event.entityId}`, {
-    input: result.usage.inputTokens,
-    output: result.usage.outputTokens,
-    searches: result.usage.fileSearchCalls,
-    cost: result.usage.costMicrosUsd,
-  });
+  await recordAgentUsage(db, event, result);
   await saveLead(
     db,
     event.workspaceId!,
@@ -1940,8 +2929,31 @@ async function processMetaInbound(db: Database, env: Env, event: IntegrationEven
     await automaticHandoff(db, event.workspaceId!, row.conversation_id, result.decision.reasonCode, event.entityId);
   } else if (result.decision.action === "ignore") {
     await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
-  } else if (result.decision.replyText) {
-    await sendMetaReply(db, env, event, row, result.decision.replyText);
+  } else {
+    const products = await currentSelectedProducts(db, event.workspaceId!, result.decision.productIds);
+    if (result.decision.productIds.length && !products.length) {
+      await automaticHandoff(db, event.workspaceId!, row.conversation_id, "catalog_selection_stale", event.entityId);
+      return;
+    }
+    let replyText = products.length
+      ? products.length === 1
+        ? "Aqui estão os dados confirmados deste item:"
+        : "Separei estas opções com dados confirmados do catálogo:"
+      : result.decision.replyText;
+    if (row.message_type === "image" && products.length) {
+      replyText = `Usei sua foto apenas como referência visual. Estas são opções parecidas do catálogo:\n\n${replyText}`;
+    }
+    if (!replyText) {
+      await automaticHandoff(db, event.workspaceId!, row.conversation_id, "empty_agent_reply", event.entityId);
+      return;
+    }
+    const asAudio = row.message_type === "audio"
+      || explicitlyRequestsAudio(row.body)
+      || result.decision.replyAsAudio;
+    const sent = asAudio
+      ? await sendAudioReply(db, env, event, row, replyText)
+      : await sendWhatsAppReply(db, env, event, row, replyText);
+    if (sent) await sendCatalogReplies(db, env, event, row, products);
   }
 }
 
@@ -2104,7 +3116,7 @@ async function processAsaasEntitlement(
 }
 
 async function handoffFailedInbound(db: Database, event: IntegrationEvent, attempts: number): Promise<void> {
-  if (event.kind !== "meta.message.received" || attempts < 2) return;
+  if (!event.kind.endsWith(".message.received") || attempts < 2) return;
   const row = await db.prepare(
     `SELECT conversation_id FROM messages WHERE workspace_id = ?1 AND meta_message_id = ?2 LIMIT 1`,
   ).bind(event.workspaceId, event.entityId).first<string>("conversation_id");
@@ -2134,8 +3146,8 @@ export async function processIntegrationBatch(batch: MessageBatch<unknown>, env:
       continue;
     }
     try {
-      if (event.kind === "meta.message.received") await processMetaInbound(db, env, event);
-      else if (event.kind === "meta.status.updated") await processMetaStatus(db, event, claim.storedKind);
+      if (event.kind.endsWith(".message.received")) await processWhatsAppInbound(db, env, event);
+      else if (event.kind.endsWith(".status.updated")) await processWhatsAppStatus(db, event, claim.storedKind);
       else if (event.provider === "asaas") await processAsaasEntitlement(db, env, event, claim.storedKind);
       await markWebhookProcessed(db, event);
       message.ack();
@@ -2145,15 +3157,30 @@ export async function processIntegrationBatch(batch: MessageBatch<unknown>, env:
         : error instanceof IntegrationInputError
           ? error.code
           : error instanceof Error ? error.name : "unknown";
-      if (error instanceof OpenAIError && event.kind === "meta.message.received" && claim.attempts >= 2) {
+      if (event.kind.endsWith(".message.received") && claim.attempts >= 2) {
         await handoffFailedInbound(db, event, claim.attempts);
-        await releaseAiReply(db, event.workspaceId!, event.entityId);
+        const storedResult = await persistedAgentResult(db, event);
+        if (storedResult) {
+          try {
+            await recordAgentUsage(db, event, storedResult);
+          } catch {
+            console.error(JSON.stringify({ event: "integration_usage_reconciliation_failed" }));
+            await db.prepare(
+              `UPDATE webhook_events SET status = 'failed', error_code = 'USAGE_RECONCILIATION_FAILED',
+               updated_at = unixepoch() * 1000 WHERE provider = ?1 AND event_id = ?2`,
+            ).bind(event.provider, event.eventKey).run();
+            message.retry({ delaySeconds: Math.min(300, 5 * (2 ** Math.min(claim.attempts, 6))) });
+            continue;
+          }
+        } else {
+          await releaseAiReply(db, event.workspaceId!, event.entityId);
+        }
         await db.prepare(
           `UPDATE webhook_events SET status = 'processed', error_code = ?1,
            processed_at = unixepoch() * 1000, result_json = NULL, result_expires_at = NULL,
            updated_at = unixepoch() * 1000 WHERE provider = ?2 AND event_id = ?3`,
         ).bind(code.slice(0, 120), event.provider, event.eventKey).run();
-        console.error(JSON.stringify({ event: "integration_openai_handoff", attempts: claim.attempts }));
+        console.error(JSON.stringify({ event: "integration_failed_handoff", code, attempts: claim.attempts }));
         message.ack();
         continue;
       }
@@ -2283,7 +3310,8 @@ async function anonymizedEmail(userId: string): Promise<string> {
 async function cleanupExpiredExports(db: Database, env: Env, now: number): Promise<void> {
   const rows = (await db.prepare(
     `SELECT w.id AS workspace_id, w.owner_id, u.email AS owner_email,
-       b.id AS bot_id, b.vector_store_id, wc.waba_id,
+       b.id AS bot_id, b.vector_store_id, wc.id AS connection_id,
+       wc.provider AS whatsapp_provider, wc.waba_id,
        ba.status AS billing_status
      FROM workspaces w
      JOIN user u ON u.id = w.owner_id
@@ -2297,7 +3325,16 @@ async function cleanupExpiredExports(db: Database, env: Env, now: number): Promi
   for (const row of rows) {
     if (row.billing_status && !["canceled", "refunded", "chargeback"].includes(row.billing_status)) continue;
     try {
-      if (row.waba_id) await unsubscribeMeta(env, row.waba_id);
+      if (row.whatsapp_provider === "meta" && row.waba_id) await unsubscribeMeta(env, row.waba_id);
+      if (row.whatsapp_provider === "baileys" && row.connection_id) {
+        try {
+          await destroyBaileysSession(env, row.connection_id);
+        } catch {
+          console.error(JSON.stringify({ event: "baileys_remote_logout_unknown", connectionId: row.connection_id }));
+        }
+        await deleteBaileysAuthState(env, row.connection_id);
+      }
+      await deleteWorkspaceMedia(env, row.workspace_id);
       if (row.bot_id) {
         const files = (await db.prepare(
           `SELECT id, openai_file_id FROM knowledge_files
@@ -2335,6 +3372,7 @@ async function cleanupExpiredExports(db: Database, env: Env, now: number): Promi
         db.prepare("DELETE FROM usage_monthly WHERE workspace_id = ?1").bind(row.workspace_id),
         db.prepare("DELETE FROM message_templates WHERE workspace_id = ?1").bind(row.workspace_id),
         db.prepare("DELETE FROM whatsapp_connections WHERE workspace_id = ?1").bind(row.workspace_id),
+        db.prepare("DELETE FROM products WHERE workspace_id = ?1").bind(row.workspace_id),
         db.prepare("DELETE FROM conversations WHERE workspace_id = ?1").bind(row.workspace_id),
         db.prepare("DELETE FROM bots WHERE workspace_id = ?1").bind(row.workspace_id),
         db.prepare(
@@ -2370,7 +3408,7 @@ async function requeueStuckWebhooks(db: Database, env: Env, now: number): Promis
        AND workspace_id IS NOT NULL AND attempts < 5 AND updated_at < ?1
        AND received_at > ?2 ORDER BY received_at LIMIT 50`,
   ).bind(now - 5 * 60_000, now - 7 * DAY_MS).all<{
-    provider: "meta" | "asaas";
+      provider: "meta" | "baileys" | "asaas";
     event_id: string;
     workspace_id: string;
     kind: string;
@@ -2392,6 +3430,69 @@ async function requeueStuckWebhooks(db: Database, env: Env, now: number): Promis
   if (events.length) await enqueueEvents(db, env.EVENT_QUEUE, events);
 }
 
+async function cleanupPendingProductMedia(db: Database, env: Env): Promise<void> {
+  if (!env.MEDIA) return;
+  const rows = (await db.prepare(
+    `SELECT id, workspace_id, metadata FROM audit_events
+     WHERE kind = 'media.cleanup.pending' ORDER BY created_at LIMIT 100`,
+  ).all<{ id: string; workspace_id: string; metadata: string }>()).results;
+  for (const row of rows) {
+    let key: string | null = null;
+    try {
+      const metadata = JSON.parse(row.metadata) as unknown;
+      key = isRecord(metadata) && typeof metadata.key === "string" ? metadata.key : null;
+    } catch {
+      // Invalid internal cleanup metadata is discarded below.
+    }
+    if (!key || !key.startsWith(`workspace/${row.workspace_id}/products/`)) {
+      await db.prepare(
+        "DELETE FROM audit_events WHERE id = ?1 AND workspace_id = ?2 AND kind = 'media.cleanup.pending'",
+      ).bind(row.id, row.workspace_id).run();
+      console.error(JSON.stringify({ event: "product_image_cleanup_invalid" }));
+      continue;
+    }
+    try {
+      await env.MEDIA.delete(key);
+      await db.prepare(
+        "DELETE FROM audit_events WHERE id = ?1 AND workspace_id = ?2 AND kind = 'media.cleanup.pending'",
+      ).bind(row.id, row.workspace_id).run();
+    } catch {
+      console.error(JSON.stringify({ event: "product_image_cleanup_retry_failed" }));
+    }
+  }
+}
+
+async function cleanupExpiredMessageMedia(db: Database, env: Env, now: number): Promise<void> {
+  if (!env.MEDIA) return;
+  for (let batch = 0; batch < 10; batch += 1) {
+    const rows = (await db.prepare(
+      `SELECT id, workspace_id, media_key FROM messages
+       WHERE media_key IS NOT NULL AND content_expires_at IS NOT NULL AND content_expires_at <= ?1
+       ORDER BY content_expires_at LIMIT 100`,
+    ).bind(now).all<{ id: string; workspace_id: string; media_key: string }>()).results;
+    if (!rows.length) return;
+    try {
+      await env.MEDIA.delete([...new Set(rows.map((row) => row.media_key))]);
+    } catch (error) {
+      console.error(JSON.stringify({
+        event: "expired_media_cleanup_failed",
+        name: error instanceof Error ? error.name : "unknown",
+      }));
+      return;
+    }
+    await db.batch(rows.map((row) => db.prepare(
+      `UPDATE messages SET media_key = NULL, updated_at = ?1
+       WHERE id = ?2 AND workspace_id = ?3 AND media_key = ?4`,
+    ).bind(now, row.id, row.workspace_id, row.media_key)));
+    if (rows.length < 100) return;
+  }
+  const backlog = await db.prepare(
+    `SELECT 1 AS found FROM messages
+     WHERE media_key IS NOT NULL AND content_expires_at IS NOT NULL AND content_expires_at <= ?1 LIMIT 1`,
+  ).bind(now).first<number>("found");
+  if (backlog) console.error(JSON.stringify({ event: "expired_media_cleanup_backlog" }));
+}
+
 /** Scheduled retention, ambiguous-checkout reconciliation, and entitlement maintenance. */
 export async function runScheduledMaintenance(env: Env): Promise<void> {
   const db = database(env);
@@ -2399,14 +3500,18 @@ export async function runScheduledMaintenance(env: Env): Promise<void> {
   await reconcileUnknownCheckouts(db, env, now);
   await requeueStuckWebhooks(db, env, now);
   await cleanupExpiredExports(db, env, now);
+  await cleanupPendingProductMedia(db, env);
+  await cleanupExpiredMessageMedia(db, env, now);
   await db.batch([
     db.prepare(
       `UPDATE webhook_events SET result_json = NULL, result_expires_at = NULL, updated_at = ?1
        WHERE result_expires_at IS NOT NULL AND result_expires_at <= ?1`,
     ).bind(now),
     db.prepare(
-      `UPDATE messages SET body = NULL, updated_at = ?1
-       WHERE body IS NOT NULL AND content_expires_at IS NOT NULL AND content_expires_at <= ?1`,
+      `UPDATE messages SET body = NULL, provider_media_id = NULL,
+       provider_media_sha256 = NULL, updated_at = ?1
+       WHERE content_expires_at IS NOT NULL AND content_expires_at <= ?1
+         AND (body IS NOT NULL OR provider_media_id IS NOT NULL OR provider_media_sha256 IS NOT NULL)`,
     ).bind(now),
     db.prepare(
       "DELETE FROM lead_records WHERE updated_at < ?1",

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { runAgentDecision, uploadKnowledgeFiles } from "../worker/openai.ts";
+import {
+  runAgentDecision,
+  synthesizeSpeech,
+  supportsAudioTranscription,
+  transcribeAudio,
+  uploadKnowledgeFiles,
+} from "../worker/openai.ts";
 
 const env = {
   OPENAI_API_KEY: "test-key",
@@ -69,9 +75,161 @@ test("gera decisão estruturada, privada e limitada", { concurrency: false }, as
     assert.equal(sent.max_output_tokens, 350);
     assert.equal(sent.tools[0].max_num_results, 3);
     assert.equal(sent.text.format.type, "json_schema");
+    assert.ok(sent.text.format.schema.required.includes("productIds"));
+    assert.ok(sent.text.format.schema.required.includes("replyAsAudio"));
     assert.equal(sent.moderation, undefined);
     assert.notEqual(sent.safety_identifier, "5511999999999");
     assert.deepEqual(calls.map((url) => url.split("/").at(-1)), ["moderations", "responses", "moderations"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("envia imagem moderada e só libera indisponível em consulta direta", { concurrency: false }, async () => {
+  const originalFetch = globalThis.fetch;
+  const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const dataUrl = `data:image/png;base64,${Buffer.from(png).toString("base64")}`;
+  let moderationCalls = 0;
+  let responseBody;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    if (url.endsWith("/moderations")) {
+      moderationCalls += 1;
+      const body = JSON.parse(String(init.body));
+      if (moderationCalls === 1) {
+        assert.equal(body.input[0].type, "text");
+        assert.equal(body.input[1].type, "image_url");
+        assert.equal(body.input[1].image_url.url, dataUrl);
+      }
+      return Response.json({ results: [{ flagged: false }] });
+    }
+    responseBody = JSON.parse(String(init.body));
+    const directLookup = JSON.stringify(responseBody.input).includes("Vestido antigo");
+    return Response.json({
+      output_text: JSON.stringify({
+        action: "reply",
+        replyText: "Encontrei opções parecidas.",
+        reasonCode: "catalog_match",
+        qualificationStage: "collecting",
+        capturedAnswers: [],
+        summary: null,
+        productIds: directLookup
+          ? ["unavailable", "missing"]
+          : ["available", "missing", "unavailable", "available"],
+        replyAsAudio: true,
+      }),
+      usage: { input_tokens: 10, output_tokens: 5 },
+    });
+  };
+  try {
+    const catalog = [{
+      id: "available",
+      sku: "VEST-AZ-M",
+      name: "Vestido azul",
+      description: "Algodão",
+      priceCents: 19990,
+      currency: "BRL",
+      options: ["M"],
+      available: true,
+    }, {
+      id: "unavailable",
+      sku: null,
+      name: "Vestido antigo",
+      description: null,
+      priceCents: 9990,
+      currency: "BRL",
+      options: [],
+      available: false,
+    }];
+    const result = await runAgentDecision(env, {
+      agent,
+      messages: [{ role: "user", text: "Tem algo parecido?", image: { dataUrl, detail: "low" } }],
+      catalog,
+      safetyIdentity: "contact",
+    });
+    assert.deepEqual(result.decision.productIds, ["available"]);
+    assert.equal(result.decision.replyAsAudio, true);
+    assert.equal(responseBody.input[0].content[0].type, "input_text");
+    assert.deepEqual(responseBody.input[0].content[1], {
+      type: "input_image",
+      image_url: dataUrl,
+      detail: "low",
+    });
+    assert.match(responseBody.instructions, /backend relê os IDs/);
+    assert.match(responseBody.instructions, /VEST-AZ-M/);
+
+    const direct = await runAgentDecision(env, {
+      agent,
+      messages: [{ role: "user", text: "O Vestido antigo está disponível?" }],
+      catalog,
+      safetyIdentity: "contact",
+    });
+    assert.deepEqual(direct.decision.productIds, ["unavailable"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("transcreve e sintetiza áudio usando fetch e FormData nativos", { concurrency: false }, async () => {
+  assert.equal(supportsAudioTranscription("audio/ogg; codecs=opus"), true);
+  assert.equal(supportsAudioTranscription("audio/aac"), false);
+  assert.equal(supportsAudioTranscription("audio/amr"), false);
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    calls.push({ url, init });
+    if (url.endsWith("/audio/transcriptions")) {
+      assert.ok(init.body instanceof FormData);
+      assert.equal(init.body.get("model"), "gpt-4o-mini-transcribe");
+      return Response.json({ text: "Quero ver os vestidos azuis." });
+    }
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.response_format, "opus");
+    const bytes = new Uint8Array(24);
+    bytes.set(new TextEncoder().encode("OggS"), 0);
+    bytes.set(new TextEncoder().encode("OpusHead"), 12);
+    return new Response(bytes, {
+      headers: { "content-type": "audio/ogg", "content-length": String(bytes.byteLength) },
+    });
+  };
+  try {
+    const transcription = await transcribeAudio(env, {
+      file: new Blob(["ID3audio"], { type: "audio/mpeg" }),
+      fileName: "cliente.mp3",
+    });
+    const speech = await synthesizeSpeech(env, "Claro, vou mostrar as opções.");
+    assert.equal(transcription.text, "Quero ver os vestidos azuis.");
+    assert.equal(speech.file.type, "audio/ogg; codecs=opus");
+    assert.deepEqual(calls.map((call) => call.url.split("/").slice(-2).join("/")), [
+      "audio/transcriptions",
+      "audio/speech",
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("interrompe áudio TTS chunked que ultrapassa 16 MB", { concurrency: false }, async () => {
+  const originalFetch = globalThis.fetch;
+  let canceled = false;
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      const allowed = new Uint8Array(16 * 1024 * 1024);
+      allowed.set(new TextEncoder().encode("OggS"), 0);
+      controller.enqueue(allowed);
+      controller.enqueue(Uint8Array.of(0));
+    },
+    cancel() {
+      canceled = true;
+    },
+  }), { headers: { "content-type": "audio/ogg" } });
+  try {
+    await assert.rejects(
+      synthesizeSpeech(env, "Resposta em áudio."),
+      /excede o limite permitido/,
+    );
+    assert.equal(canceled, true);
   } finally {
     globalThis.fetch = originalFetch;
   }

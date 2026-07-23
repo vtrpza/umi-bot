@@ -4,7 +4,7 @@ export default function manifest(): MetadataRoute.Manifest {
   return {
     name: "Umi — agente de IA para WhatsApp",
     short_name: "Umi",
-    description: "Configure um agente de IA para responder, qualificar e transferir conversas no WhatsApp oficial.",
+    description: "Configure um agente de IA para responder, qualificar e transferir conversas no WhatsApp.",
     start_url: "/app",
     display: "standalone",
     background_color: "#f6f0e6",

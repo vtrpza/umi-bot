@@ -43,6 +43,34 @@
       "when": 1784662977578,
       "tag": "0005_chunky_nightshade",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1784671764776,
+      "tag": "0006_productive_queen_noir",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1784672361035,
+      "tag": "0007_wakeful_stark_industries",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1784758880432,
+      "tag": "0008_cloudy_captain_universe",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1784759823978,
+      "tag": "0009_abnormal_scarlet_witch",
+      "breakpoints": true
     }
   ]
 }

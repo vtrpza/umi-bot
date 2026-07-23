@@ -21,8 +21,8 @@ export const ASAAS_PLANS = Object.freeze({
   essential: Object.freeze({
     code: "essential" as const,
     name: "Essencial",
-    monthlyCents: 14_900,
-    annualCents: 149_000,
+    monthlyCents: 19_668,
+    annualCents: 196_680,
     aiReplies: 600,
     maxFiles: 10,
     maxKnowledgeBytes: 25 * 1024 * 1024,
@@ -30,8 +30,8 @@ export const ASAAS_PLANS = Object.freeze({
   pro: Object.freeze({
     code: "pro" as const,
     name: "Pro",
-    monthlyCents: 29_900,
-    annualCents: 299_000,
+    monthlyCents: 39_468,
+    annualCents: 394_680,
     aiReplies: 1_500,
     maxFiles: 50,
     maxKnowledgeBytes: 100 * 1024 * 1024,
@@ -39,8 +39,8 @@ export const ASAAS_PLANS = Object.freeze({
   scale: Object.freeze({
     code: "scale" as const,
     name: "Escala",
-    monthlyCents: 59_900,
-    annualCents: 599_000,
+    monthlyCents: 79_068,
+    annualCents: 790_680,
     aiReplies: 3_000,
     maxFiles: 100,
     maxKnowledgeBytes: 250 * 1024 * 1024,

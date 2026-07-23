@@ -1,8 +1,8 @@
 # Umi
 
-SaaS mobile-first para pequenas empresas brasileiras configurarem um agente de IA no WhatsApp oficial. A Umi consulta os materiais do negócio, responde e qualifica em texto e transfere a conversa para uma pessoa quando necessário.
+SaaS mobile-first para pequenas empresas brasileiras configurarem um agente de IA no WhatsApp. A Umi entende textos, imagens, mensagens de voz e áudios compatíveis, consulta os materiais e o catálogo do negócio, responde com informações confirmadas e transfere a conversa para uma pessoa quando necessário.
 
-O repositório implementa o núcleo do MVP para piloto assistido. Uso com dados pessoais reais permanece condicionado às aprovações da Meta, testes de produção do Asaas e validação jurídica/contábil descritos em **Gate de produção**.
+O repositório mantém dois transportes de WhatsApp: Meta Cloud API e Baileys. `WHATSAPP_PROVIDER` escolhe somente o fluxo de novas conexões; cada linha persiste seu próprio `provider`.
 
 ## Escopo do MVP
 
@@ -10,25 +10,29 @@ O repositório implementa o núcleo do MVP para piloto assistido. Uso com dados 
 - Google OAuth e sessão stateful de sete dias no D1.
 - Onboarding persistente, base de conhecimento PDF/DOCX/TXT/Markdown e até três perguntas de qualificação.
 - OpenAI Responses API com saída estruturada, file search, moderação de entrada/saída e `store:false`.
-- WhatsApp Cloud API, Embedded Signup, webhooks assinados, inbox, handoff e resposta humana.
+- Meta Cloud API e Baileys com pipeline compartilhado, inbox, handoff e resposta humana.
+- Entrada por texto, imagem, mensagem de voz OGG/Opus ou áudio MP3/MP4; respostas por texto, fotos reais do catálogo ou áudio com voz de IA. AAC/AMR ficam disponíveis na inbox e seguem para atendimento humano no MVP.
+- Catálogo de produtos com foto, preço, opções e disponibilidade confirmados antes do envio.
 - Checkout hospedado e assinatura Umi via Asaas.
-- Planos Essencial, Pro e Escala com franquias explícitas; sem excedente automático.
+- Planos Essencial (R$ 196,68/mês ou R$ 1.966,80/ano), Pro (R$ 394,68/mês ou R$ 3.946,80/ano) e Escala (R$ 790,68/mês ou R$ 7.906,80/ano), com franquias explícitas e sem excedente automático.
 - Exportação e exclusão de conta, retenção curta de mensagens e trilha de auditoria.
 
-Agenda, CRM, campanhas, disparos, voz, imagens, áudio, multiusuário e cobrança do cliente final não fazem parte deste MVP.
+Agenda, CRM, campanhas, disparos, multiusuário, carrinho, pedido, pagamento do cliente final, integração com ERP e geração de imagens não fazem parte deste MVP.
 
 ## Arquitetura
 
-Um único Cloudflare Worker atende vinext, APIs, webhooks, consumidor da Queue e manutenção horária.
+Um único Cloudflare Worker atende vinext, APIs, webhooks, consumidor da Queue e manutenção horária. Um Container singleton mantém até dez sockets Baileys isolados por conexão.
 
 ```text
 Browser mobile ── Google OAuth ── Worker/vinext ── D1
                                       │
                      ┌────────────────┼────────────────┐
                      │                │                │
-              OpenAI Responses   Meta Cloud API   Asaas Checkout
-                     │                │                │
-                     └──── webhooks → D1 → Queue ─────┘
+              OpenAI Responses   WhatsApp         Asaas Checkout
+                                     │
+                              Meta ou Container
+                     │               │                 │
+                     └──── eventos → D1 → Queue ───────┘
                                          │
                                          └─ DLQ após 3 tentativas
 ```
@@ -36,12 +40,15 @@ Browser mobile ── Google OAuth ── Worker/vinext ── D1
 - D1 é a fonte de verdade e todas as consultas de negócio usam o `workspace_id` obtido da sessão.
 - Webhooks validam assinatura/token, normalizam e deduplicam antes de enfileirar eventos mínimos.
 - A Queue entrega pelo menos uma vez; `webhook_events`, `wamid` e IDs do provedor garantem idempotência.
-- Tokens da Meta, OpenAI, Asaas e autenticação ficam somente em Worker Secrets.
-- R2, Durable Objects, Workflows, AI Gateway e múltiplos Workers foram deliberadamente deixados de fora.
+- Tokens da Meta, OpenAI e Asaas ficam somente em Worker Secrets.
+- O R2 guarda mídias e `baileys-auth/{connectionId}/...`; objetos de autenticação são cifrados com AES-256-GCM e AAD por conexão/chave.
+- O Durable Object `BaileysBridgeContainer` expõe o R2/D1 ao processo apenas pelo outbound handler `umi.internal`; a imagem não recebe credenciais R2.
 
 ## Desenvolvimento
 
 Requisitos: Node.js `>=22.13`, conta Cloudflare e credenciais de sandbox dos provedores que serão exercitados.
+
+Containers exige Workers Paid. O Dockerfile usa Node 22 e é construído para `linux/amd64` pelo Wrangler.
 
 ```bash
 npm ci
@@ -56,6 +63,7 @@ Para gerar segredos fortes:
 
 ```bash
 openssl rand -base64 48
+openssl rand -base64 32 # BAILEYS_AUTH_ENCRYPTION_KEY
 ```
 
 No Google Cloud, cadastre a origem local e o callback do Better Auth:
@@ -86,14 +94,16 @@ npx wrangler queues create umi-events-staging
 npx wrangler queues create umi-events-staging-dlq
 npx wrangler queues create umi-events
 npx wrangler queues create umi-events-dlq
+npx wrangler r2 bucket create umi-media-staging
+npx wrangler r2 bucket create umi-media
 ```
 
 Exporte os IDs retornados antes do build; o ID zero do repositório é proposital e impede publicação acidental no banco errado.
 
 ```bash
-export CLOUDFLARE_ACCOUNT_ID="..."
-export CLOUDFLARE_D1_STAGING_DATABASE_ID="..."
-export CLOUDFLARE_D1_DATABASE_ID="..."
+export CLOUDFLARE_ACCOUNT_ID="507fb10f73b7be4e04158e98ef2d35db"
+export CLOUDFLARE_D1_STAGING_DATABASE_ID="022e53cc-8154-4887-bfe8-dcffece10d9f"
+export CLOUDFLARE_D1_DATABASE_ID="b7165dd0-e1a9-40cc-8b03-696f61ddf653"
 ```
 
 Cadastre os mesmos nomes de segredo para staging (`--env staging`) e produção:
@@ -112,6 +122,7 @@ META_CONFIG_ID
 META_SYSTEM_USER_TOKEN
 META_VERIFY_TOKEN
 META_GRAPH_VERSION
+BAILEYS_AUTH_ENCRYPTION_KEY
 ASAAS_API_KEY
 ASAAS_WEBHOOK_TOKEN
 ```
@@ -174,7 +185,12 @@ GET      /api/me
 GET|PATCH /api/agent
 GET|POST|DELETE /api/agent/knowledge
 POST     /api/agent/test
+GET|POST /api/catalog
+PATCH|DELETE /api/catalog/:id
+GET|HEAD /api/media/product|message/:id
 POST     /api/meta/connect/start|complete|disconnect
+POST     /api/whatsapp/connect/start|complete|disconnect
+GET      /api/whatsapp/connect/status
 GET|POST /webhooks/meta
 GET      /api/conversations
 GET|POST /api/conversations/:id/messages
@@ -186,11 +202,12 @@ GET      /api/account/export
 DELETE   /api/account
 ```
 
-Rotas privadas ignoram qualquer tenant enviado pelo browser. Mutations exigem origem da própria aplicação; cookies são host-only, `HttpOnly`, `Secure` e `SameSite=Lax`.
+Rotas privadas ignoram qualquer tenant enviado pelo browser. Mutations exigem origem da própria aplicação; a criação de produto exige `Idempotency-Key`; cookies são host-only, `HttpOnly`, `Secure` e `SameSite=Lax`.
 
 ## Operação e privacidade
 
-- Conteúdo de mensagens recebe expiração de 24 horas; leituras mascaram o corpo vencido e a manutenção horária o redige.
+- Texto, imagens, áudios e transcrições de conversa recebem expiração de 24 horas; leituras mascaram conteúdo vencido e a manutenção horária remove corpo, identificadores e objetos R2.
+- Fotos do catálogo permanecem no R2 até o produto ou a conta ser excluído.
 - Leads estruturados expiram em 12 meses; modo exportação termina após 30 dias.
 - Arquivos e vector store OpenAI são removidos na exclusão da conta.
 - Logs registram somente códigos e estados, nunca telefone completo, mensagem, documento, token ou dado financeiro.
@@ -201,12 +218,12 @@ Rotas privadas ignoram qualquer tenant enviado pelo browser. Mutations exigem or
 
 Não liberar clientes reais até que todos os itens abaixo tenham evidência:
 
-1. App Review/Advanced Access e enquadramento operacional confirmados pela Meta.
-2. WABA real recebe, responde, atualiza status e faz handoff sem duplicar mensagem.
+1. Workers Paid e o Container estão disponíveis na conta de deploy.
+2. Dois números reais recebem texto, imagem e áudio, respondem com texto, foto e áudio, atualizam status e fazem handoff sem duplicar mensagem nem cruzar workspaces.
 3. Asaas passa confirmação, duplicidade, atraso, cancelamento e estorno em sandbox e produção.
 4. Jurídico aprova Termos, Privacidade, DPA, CDC/LGPD e transferências internacionais.
 5. Contador define CNPJ/CNAE, ISS/NFS-e e retenções.
 6. Exportação, exclusão, restauração D1 e resposta a incidente são ensaiadas.
-7. Avaliação de 50 casos alcança 90% de respostas corretas/fundamentadas, no máximo 2% de afirmações sem suporte e 100% de handoff obrigatório.
+7. Avaliação de 50 casos, incluindo entradas multimodais e busca no catálogo, alcança 90% de respostas corretas/fundamentadas, no máximo 2% de afirmações sem suporte e 100% de handoff obrigatório.
 
 O beta público fica bloqueado enquanto qualquer gate estiver pendente. O caminho recomendado é piloto assistido com 5–10 empresas do ICP.

@@ -2,11 +2,14 @@ export type IntegrationEventKind =
   | "meta.message.received"
   | "meta.status.updated"
   | "meta.template.updated"
+  | "baileys.message.received"
+  | "baileys.status.updated"
+  | "baileys.connection.updated"
   | "asaas.payment.updated"
   | "asaas.subscription.updated";
 
 export type IntegrationEvent = {
-  provider: "meta" | "asaas";
+  provider: "meta" | "baileys" | "asaas";
   eventKey: string;
   workspaceId?: string;
   kind: IntegrationEventKind;

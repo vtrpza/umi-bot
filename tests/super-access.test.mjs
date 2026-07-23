@@ -61,6 +61,8 @@ async function migratedDatabase() {
     "0003_chemical_purple_man.sql",
     "0004_lucky_skreet.sql",
     "0005_chunky_nightshade.sql",
+    "0006_productive_queen_noir.sql",
+    "0007_wakeful_stark_industries.sql",
   ]) {
     const migration = await readFile(new URL(`../drizzle/${name}`, import.meta.url), "utf8");
     sqlite.exec(migration.replaceAll("--> statement-breakpoint", ""));
@@ -221,6 +223,8 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
             qualificationStage: "new",
             capturedAnswers: [],
             summary: null,
+            productIds: [],
+            replyAsAudio: false,
           }),
           usage: { input_tokens: 25, output_tokens: 8 },
         });

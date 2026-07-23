@@ -2,8 +2,13 @@ import { AuthConfigurationError, getUmiSession, type UmiSession } from "./auth";
 import { isSuperUser } from "./access";
 import { AsaasApiError } from "./asaas";
 import { IntegrationInputError, isRecord, readBoundedJson } from "./integration-events";
-import { prepareWorkspaceDeletion } from "./integration-router";
-import { MetaApiError, isWithinCustomerServiceWindow, sendWhatsAppText } from "./meta";
+import { deleteWorkspaceMedia, prepareWorkspaceDeletion } from "./integration-router";
+import { isWithinCustomerServiceWindow } from "./meta";
+import {
+  WhatsAppTransportError,
+  sendWhatsAppTextTransport,
+  type WhatsAppProvider,
+} from "./whatsapp";
 import {
   OpenAIError,
   deleteKnowledgeFile,
@@ -11,6 +16,7 @@ import {
   listKnowledgeFiles,
   runAgentDecision,
   uploadKnowledgeFiles,
+  type AgentCatalogItem,
   type AgentConfig,
   type AgentMessage,
 } from "./openai";
@@ -22,6 +28,9 @@ const JSON_HEADERS = {
 const MUTATING_METHODS = new Set(["DELETE", "PATCH", "POST", "PUT"]);
 const MAX_JSON_BYTES = 32 * 1024;
 const MAX_MULTIPART_BYTES = 13 * 1024 * 1024;
+const MAX_PRODUCT_MULTIPART_BYTES = 6 * 1024 * 1024;
+const MAX_PRODUCT_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_PRODUCTS = 100;
 const META_SEND_TIMEOUT_MS = 15_000;
 const ALLOWED_UPLOAD_EXTENSIONS = new Set(["docx", "md", "pdf", "txt"]);
 
@@ -71,6 +80,22 @@ type KnowledgeRow = {
   media_type: string;
   bytes: number;
   status: string;
+  created_at: number;
+  updated_at: number;
+};
+
+type ProductRow = {
+  id: string;
+  workspace_id: string;
+  sku: string | null;
+  name: string;
+  description: string | null;
+  price_cents: number;
+  currency: string;
+  options_json: string | null;
+  available: number | boolean;
+  image_key: string;
+  image_media_type: string;
   created_at: number;
   updated_at: number;
 };
@@ -205,6 +230,56 @@ function publicKnowledgeFile(row: KnowledgeRow) {
   };
 }
 
+function productOptions(value: string | null): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string").slice(0, 20)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function publicProduct(row: ProductRow) {
+  return {
+    id: row.id,
+    sku: row.sku,
+    name: row.name,
+    description: row.description,
+    priceCents: row.price_cents,
+    currency: row.currency,
+    options: productOptions(row.options_json),
+    available: Boolean(row.available),
+    imageUrl: `/api/media/product/${encodeURIComponent(row.id)}`,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function agentCatalogProduct(row: ProductRow): AgentCatalogItem {
+  return {
+    id: row.id,
+    sku: row.sku,
+    name: row.name,
+    description: row.description?.slice(0, 300) ?? null,
+    priceCents: row.price_cents,
+    currency: row.currency,
+    options: productOptions(row.options_json),
+    available: Boolean(row.available),
+  };
+}
+
+function productTestLine(row: ProductRow): string {
+  const price = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" })
+    .format(row.price_cents / 100);
+  const options = productOptions(row.options_json);
+  return `${row.name} — ${price} — ${row.available ? "disponível" : "indisponível"}${
+    options.length ? ` — opções: ${options.join(", ")}` : ""
+  }`;
+}
+
 async function workspaceFor(
   db: Database,
   umiSession: UmiSession,
@@ -323,6 +398,9 @@ function isPrivateRoute(path: string): boolean {
     || path === "/api/agent"
     || path === "/api/agent/knowledge"
     || path === "/api/agent/test"
+    || path === "/api/catalog"
+    || /^\/api\/catalog\/[^/]+$/.test(path)
+    || /^\/api\/media\/(?:product|message)\/[^/]+$/.test(path)
     || path === "/api/conversations"
     || /^\/api\/conversations\/[^/]+\/(messages|handoff|resume|close)$/.test(path)
     || path === "/api/account/export"
@@ -765,6 +843,454 @@ async function removeKnowledge(
   return empty();
 }
 
+function productId(path: string): string | null {
+  const match = path.match(/^\/api\/catalog\/([^/]+)$/);
+  if (!match) return null;
+  try {
+    const id = decodeURIComponent(match[1]);
+    return /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+function productIdempotencyKey(request: Request): string {
+  const value = request.headers.get("idempotency-key")?.trim() ?? "";
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}$/.test(value)) {
+    throw new ApiError(400, "IDEMPOTENCY_KEY_REQUIRED", "Envie uma chave de idempotência válida.");
+  }
+  return value;
+}
+
+async function idempotentProductId(workspaceId: string, key: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`${workspaceId}\u0000${key}`),
+  ));
+  return `product-${Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function mediaId(path: string): { kind: "product" | "message"; id: string } | null {
+  const match = path.match(/^\/api\/media\/(product|message)\/([^/]+)$/);
+  if (!match) return null;
+  try {
+    const id = decodeURIComponent(match[2]);
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(id)) return null;
+    return { kind: match[1] as "product" | "message", id };
+  } catch {
+    return null;
+  }
+}
+
+function productImage(file: File): Promise<{ bytes: Uint8Array; mediaType: string; extension: string }> {
+  if (file.size < 8 || file.size > MAX_PRODUCT_IMAGE_BYTES) {
+    throw new ApiError(413, "PRODUCT_IMAGE_TOO_LARGE", "A foto precisa ter no máximo 5 MB.");
+  }
+  return file.arrayBuffer().then((buffer) => {
+    const bytes = new Uint8Array(buffer);
+    const jpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const png = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e
+      && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a
+      && bytes[6] === 0x1a && bytes[7] === 0x0a;
+    if (!jpeg && !png) {
+      throw new ApiError(400, "INVALID_PRODUCT_IMAGE", "Envie uma foto JPEG ou PNG válida.");
+    }
+    return jpeg
+      ? { bytes, mediaType: "image/jpeg", extension: "jpg" }
+      : { bytes, mediaType: "image/png", extension: "png" };
+  });
+}
+
+type ProductInput = {
+  name: string;
+  sku: string | null;
+  description: string | null;
+  priceCents: number;
+  options: string[];
+  available: boolean;
+  photo: File | null;
+};
+
+async function productForm(request: Request, current?: ProductRow): Promise<ProductInput> {
+  const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.startsWith("multipart/form-data")) {
+    throw new ApiError(415, "UNSUPPORTED_MEDIA_TYPE", "Envie o produto como formulário multipart.");
+  }
+  const contentLength = Number(request.headers.get("content-length") ?? 0);
+  if (!Number.isFinite(contentLength) || contentLength <= 0) {
+    throw new ApiError(411, "CONTENT_LENGTH_REQUIRED", "Informe o tamanho do cadastro antes de enviar.");
+  }
+  if (contentLength > MAX_PRODUCT_MULTIPART_BYTES) {
+    throw new ApiError(413, "PRODUCT_TOO_LARGE", "O cadastro com a foto excede 6 MB.");
+  }
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    throw new ApiError(400, "INVALID_PRODUCT", "Não foi possível ler o cadastro do produto.");
+  }
+  const value = (key: string): FormDataEntryValue | null => form.has(key) ? form.get(key) : null;
+  const text = (key: string, fallback: string | null): string | null => {
+    const entry = value(key);
+    if (entry === null) return fallback;
+    if (typeof entry !== "string") throw new ApiError(400, "INVALID_PRODUCT", `${key} é inválido.`);
+    return entry.trim();
+  };
+  const name = text("name", current?.name ?? null);
+  if (!name || name.length > 120) {
+    throw new ApiError(400, "INVALID_PRODUCT", "O nome do produto é obrigatório e deve ter até 120 caracteres.");
+  }
+  const skuValue = text("sku", current?.sku ?? null);
+  if (skuValue !== null && skuValue.length > 80) {
+    throw new ApiError(400, "INVALID_PRODUCT", "O SKU deve ter até 80 caracteres.");
+  }
+  const descriptionValue = text("description", current?.description ?? null);
+  if (descriptionValue !== null && descriptionValue.length > 1_000) {
+    throw new ApiError(400, "INVALID_PRODUCT", "A descrição deve ter até 1.000 caracteres.");
+  }
+  const rawPrice = text("priceCents", current ? String(current.price_cents) : null);
+  if (!rawPrice || !/^\d{1,9}$/.test(rawPrice)) {
+    throw new ApiError(400, "INVALID_PRODUCT", "Informe o preço em centavos.");
+  }
+  const priceCents = Number(rawPrice);
+  if (!Number.isSafeInteger(priceCents) || priceCents > 99_999_999) {
+    throw new ApiError(400, "INVALID_PRODUCT", "O preço informado é inválido.");
+  }
+  const rawOptions = text("options", current?.options_json ?? "[]") ?? "[]";
+  let options: unknown;
+  try {
+    options = JSON.parse(rawOptions) as unknown;
+  } catch {
+    throw new ApiError(400, "INVALID_PRODUCT", "As opções do produto são inválidas.");
+  }
+  if (!Array.isArray(options) || options.length > 20
+    || options.some((item) => typeof item !== "string" || !item.trim() || item.trim().length > 80)) {
+    throw new ApiError(400, "INVALID_PRODUCT", "Use no máximo 20 opções de até 80 caracteres.");
+  }
+  const normalizedOptions = options.map((item) => (item as string).trim());
+  const rawAvailable = text("available", current ? String(Boolean(current.available)) : "true");
+  if (rawAvailable !== "true" && rawAvailable !== "false") {
+    throw new ApiError(400, "INVALID_PRODUCT", "A disponibilidade é inválida.");
+  }
+  const photoEntries = form.getAll("photo");
+  if (photoEntries.length > 1 || photoEntries.some((item) => !(item instanceof File))) {
+    throw new ApiError(400, "INVALID_PRODUCT_IMAGE", "Envie somente uma foto por produto.");
+  }
+  const photo = photoEntries[0] instanceof File && photoEntries[0].size > 0 ? photoEntries[0] : null;
+  if (!current && !photo) throw new ApiError(400, "PRODUCT_IMAGE_REQUIRED", "Adicione uma foto do produto.");
+  return {
+    name,
+    sku: skuValue || null,
+    description: descriptionValue || null,
+    priceCents,
+    options: normalizedOptions,
+    available: rawAvailable === "true",
+    photo,
+  };
+}
+
+async function catalogRows(db: Database, workspaceId: string): Promise<ProductRow[]> {
+  return (await db.prepare(
+    `SELECT id, workspace_id, sku, name, description, price_cents, currency,
+       options_json, available, image_key, image_media_type, created_at, updated_at
+     FROM products WHERE workspace_id = ?1 ORDER BY available DESC, name COLLATE NOCASE, id`,
+  ).bind(workspaceId).all<ProductRow>()).results;
+}
+
+async function listCatalog(db: Database, workspaceId: string): Promise<Response> {
+  const products = await catalogRows(db, workspaceId);
+  return json({ products: products.map(publicProduct), limit: MAX_PRODUCTS });
+}
+
+function mediaBucket(env: Env): R2Bucket {
+  if (!env.MEDIA) throw new AuthConfigurationError("O binding R2 MEDIA não está configurado.");
+  return env.MEDIA;
+}
+
+function duplicateProductSku(error: unknown): boolean {
+  return error instanceof Error
+    && /(?:products_workspace_sku_unique|products\.workspace_id,\s*products\.sku|unique constraint)/iu.test(error.message);
+}
+
+async function completeMediaCleanup(
+  db: Database,
+  bucket: R2Bucket,
+  workspaceId: string,
+  cleanupId: string,
+  key: string,
+): Promise<void> {
+  try {
+    await bucket.delete(key);
+    await db.prepare(
+      "DELETE FROM audit_events WHERE id = ?1 AND workspace_id = ?2 AND kind = 'media.cleanup.pending'",
+    ).bind(cleanupId, workspaceId).run();
+  } catch {
+    console.error(JSON.stringify({ event: "product_image_cleanup_deferred" }));
+  }
+}
+
+async function deferMediaCleanup(
+  db: Database,
+  bucket: R2Bucket,
+  workspaceId: string,
+  key: string,
+): Promise<void> {
+  const cleanupId = `media-cleanup:${crypto.randomUUID()}`;
+  try {
+    await db.prepare(
+      `INSERT INTO audit_events (id, workspace_id, kind, metadata)
+       VALUES (?1, ?2, 'media.cleanup.pending', ?3)`,
+    ).bind(cleanupId, workspaceId, JSON.stringify({ key })).run();
+    await completeMediaCleanup(db, bucket, workspaceId, cleanupId, key);
+  } catch {
+    try {
+      await bucket.delete(key);
+    } catch {
+      console.error(JSON.stringify({ event: "product_image_rollback_cleanup_failed" }));
+    }
+  }
+}
+
+async function createProduct(
+  request: Request,
+  db: Database,
+  env: Env,
+  context: WorkspaceContext,
+): Promise<Response> {
+  assertWritable(context);
+  const idempotencyKey = productIdempotencyKey(request);
+  const id = await idempotentProductId(context.workspace.id, idempotencyKey);
+  const replay = await db.prepare(
+    `SELECT id, workspace_id, sku, name, description, price_cents, currency,
+       options_json, available, image_key, image_media_type, created_at, updated_at
+     FROM products WHERE id = ?1 AND workspace_id = ?2 LIMIT 1`,
+  ).bind(id, context.workspace.id).first<ProductRow>();
+  if (replay) {
+    await recordAudit(
+      db, context.workspace.id, null, "catalog.product.created", { productId: id }, `catalog-product-created:${id}`,
+    );
+    return json({ product: publicProduct(replay) }, 200, { "idempotent-replay": "true" });
+  }
+  const input = await productForm(request);
+  const image = await productImage(input.photo!);
+  const imageKey = `workspace/${context.workspace.id}/products/${id}/${crypto.randomUUID()}.${image.extension}`;
+  const bucket = mediaBucket(env);
+  await bucket.put(imageKey, image.bytes, { httpMetadata: { contentType: image.mediaType } });
+  let inserted = false;
+  try {
+    const result = await db.prepare(
+      `INSERT INTO products
+         (id, workspace_id, sku, name, description, price_cents, currency,
+          options_json, available, image_key, image_media_type)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'BRL', ?7, ?8, ?9, ?10
+       WHERE (SELECT count(*) FROM products WHERE workspace_id = ?2) < ?11`,
+    ).bind(
+      id, context.workspace.id, input.sku, input.name, input.description,
+      input.priceCents, JSON.stringify(input.options), input.available ? 1 : 0,
+      imageKey, image.mediaType, MAX_PRODUCTS,
+    ).run();
+    inserted = result.meta.changes === 1;
+  } catch (error) {
+    const racedReplay = await db.prepare(
+      `SELECT id, workspace_id, sku, name, description, price_cents, currency,
+         options_json, available, image_key, image_media_type, created_at, updated_at
+       FROM products WHERE id = ?1 AND workspace_id = ?2 LIMIT 1`,
+    ).bind(id, context.workspace.id).first<ProductRow>();
+    if (racedReplay) {
+      await recordAudit(
+        db, context.workspace.id, null, "catalog.product.created", { productId: id }, `catalog-product-created:${id}`,
+      );
+      return json({ product: publicProduct(racedReplay) }, 200, { "idempotent-replay": "true" });
+    }
+    if (duplicateProductSku(error)) {
+      throw new ApiError(409, "PRODUCT_SKU_EXISTS", "Já existe um produto com este SKU.");
+    }
+    throw error;
+  } finally {
+    if (!inserted) await deferMediaCleanup(db, bucket, context.workspace.id, imageKey);
+  }
+  if (!inserted) {
+    const racedReplay = await db.prepare(
+      `SELECT id, workspace_id, sku, name, description, price_cents, currency,
+         options_json, available, image_key, image_media_type, created_at, updated_at
+       FROM products WHERE id = ?1 AND workspace_id = ?2 LIMIT 1`,
+    ).bind(id, context.workspace.id).first<ProductRow>();
+    if (racedReplay) {
+      await recordAudit(
+        db, context.workspace.id, null, "catalog.product.created", { productId: id }, `catalog-product-created:${id}`,
+      );
+      return json({ product: publicProduct(racedReplay) }, 200, { "idempotent-replay": "true" });
+    }
+    throw new ApiError(422, "CATALOG_LIMIT", "O catálogo atingiu o limite de 100 produtos.");
+  }
+  await recordAudit(
+    db, context.workspace.id, null, "catalog.product.created", { productId: id }, `catalog-product-created:${id}`,
+  );
+  const product = await db.prepare(
+    `SELECT id, workspace_id, sku, name, description, price_cents, currency,
+       options_json, available, image_key, image_media_type, created_at, updated_at
+     FROM products WHERE id = ?1 AND workspace_id = ?2`,
+  ).bind(id, context.workspace.id).first<ProductRow>();
+  if (!product) throw new ApiError(500, "PRODUCT_SAVE_FAILED", "Não foi possível confirmar o produto.");
+  return json({ product: publicProduct(product) }, 201);
+}
+
+async function updateProduct(
+  request: Request,
+  db: Database,
+  env: Env,
+  context: WorkspaceContext,
+  id: string,
+): Promise<Response> {
+  assertWritable(context);
+  const current = await db.prepare(
+    `SELECT id, workspace_id, sku, name, description, price_cents, currency,
+       options_json, available, image_key, image_media_type, created_at, updated_at
+     FROM products WHERE id = ?1 AND workspace_id = ?2`,
+  ).bind(id, context.workspace.id).first<ProductRow>();
+  if (!current) throw new ApiError(404, "PRODUCT_NOT_FOUND", "Produto não encontrado.");
+  const input = await productForm(request, current);
+  let imageKey = current.image_key;
+  let imageMediaType = current.image_media_type;
+  let replacementKey: string | null = null;
+  const bucket = input.photo ? mediaBucket(env) : null;
+  if (input.photo && bucket) {
+    const image = await productImage(input.photo);
+    replacementKey = `workspace/${context.workspace.id}/products/${id}/${crypto.randomUUID()}.${image.extension}`;
+    await bucket.put(replacementKey, image.bytes, { httpMetadata: { contentType: image.mediaType } });
+    imageKey = replacementKey;
+    imageMediaType = image.mediaType;
+  }
+  let updated: D1Result<unknown>;
+  let cleanupId: string | null = null;
+  const updatedAt = Math.max(Date.now(), current.updated_at + 1);
+  try {
+    const update = db.prepare(
+      `UPDATE products SET sku = ?1, name = ?2, description = ?3, price_cents = ?4,
+         options_json = ?5, available = ?6, image_key = ?7, image_media_type = ?8,
+         updated_at = ?9
+       WHERE id = ?10 AND workspace_id = ?11 AND updated_at = ?12`,
+    ).bind(
+      input.sku, input.name, input.description, input.priceCents, JSON.stringify(input.options),
+      input.available ? 1 : 0, imageKey, imageMediaType, updatedAt,
+      id, context.workspace.id, current.updated_at,
+    );
+    if (replacementKey && bucket) {
+      cleanupId = `media-cleanup:${crypto.randomUUID()}`;
+      const results = await db.batch([
+        db.prepare(
+          `INSERT INTO audit_events (id, workspace_id, kind, metadata)
+           SELECT ?1, ?2, 'media.cleanup.pending', ?3 FROM products
+           WHERE id = ?4 AND workspace_id = ?2 AND updated_at = ?5`,
+        ).bind(
+          cleanupId,
+          context.workspace.id,
+          JSON.stringify({ key: current.image_key }),
+          id,
+          current.updated_at,
+        ),
+        update,
+      ]);
+      updated = results[1];
+    } else {
+      updated = await update.run();
+    }
+  } catch (error) {
+    if (replacementKey && bucket) {
+      await deferMediaCleanup(db, bucket, context.workspace.id, replacementKey);
+    }
+    if (duplicateProductSku(error)) {
+      throw new ApiError(409, "PRODUCT_SKU_EXISTS", "Já existe um produto com este SKU.");
+    }
+    throw error;
+  }
+  if (updated.meta.changes !== 1) {
+    if (replacementKey && bucket) {
+      await deferMediaCleanup(db, bucket, context.workspace.id, replacementKey);
+    }
+    throw new ApiError(409, "PRODUCT_NOT_UPDATED", "O produto mudou durante a solicitação.");
+  }
+  if (replacementKey && bucket && cleanupId) {
+    await completeMediaCleanup(db, bucket, context.workspace.id, cleanupId, current.image_key);
+  }
+  await recordAudit(db, context.workspace.id, null, "catalog.product.updated", { productId: id });
+  const product = await db.prepare(
+    `SELECT id, workspace_id, sku, name, description, price_cents, currency,
+       options_json, available, image_key, image_media_type, created_at, updated_at
+     FROM products WHERE id = ?1 AND workspace_id = ?2`,
+  ).bind(id, context.workspace.id).first<ProductRow>();
+  if (!product) throw new ApiError(404, "PRODUCT_NOT_FOUND", "Produto não encontrado.");
+  return json({ product: publicProduct(product) });
+}
+
+async function removeProduct(
+  db: Database,
+  env: Env,
+  context: WorkspaceContext,
+  id: string,
+): Promise<Response> {
+  assertWritable(context);
+  const current = await db.prepare(
+    "SELECT image_key, updated_at FROM products WHERE id = ?1 AND workspace_id = ?2",
+  ).bind(id, context.workspace.id).first<{ image_key: string; updated_at: number }>();
+  if (!current) throw new ApiError(404, "PRODUCT_NOT_FOUND", "Produto não encontrado.");
+  const cleanupId = `media-cleanup:${crypto.randomUUID()}`;
+  const results = await db.batch([
+    db.prepare(
+      `INSERT INTO audit_events (id, workspace_id, kind, metadata)
+       SELECT ?1, ?2, 'media.cleanup.pending', ?3 FROM products
+       WHERE id = ?4 AND workspace_id = ?2 AND updated_at = ?5`,
+    ).bind(cleanupId, context.workspace.id, JSON.stringify({ key: current.image_key }), id, current.updated_at),
+    db.prepare(
+      "DELETE FROM products WHERE id = ?1 AND workspace_id = ?2 AND updated_at = ?3",
+    ).bind(id, context.workspace.id, current.updated_at),
+  ]);
+  const removed = results[1];
+  if (removed.meta.changes !== 1) throw new ApiError(409, "PRODUCT_NOT_REMOVED", "O produto mudou durante a solicitação.");
+  await completeMediaCleanup(db, mediaBucket(env), context.workspace.id, cleanupId, current.image_key);
+  await recordAudit(db, context.workspace.id, null, "catalog.product.deleted", { productId: id });
+  return empty();
+}
+
+async function servePrivateMedia(
+  request: Request,
+  db: Database,
+  env: Env,
+  workspaceId: string,
+  media: { kind: "product" | "message"; id: string },
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") return methodNotAllowed("GET", "HEAD");
+  const row = media.kind === "product"
+    ? await db.prepare(
+      `SELECT image_key AS media_key, image_media_type AS media_type, NULL AS content_expires_at
+       FROM products WHERE id = ?1 AND workspace_id = ?2 LIMIT 1`,
+    ).bind(media.id, workspaceId).first<{ media_key: string; media_type: string; content_expires_at: number | null }>()
+    : await db.prepare(
+      `SELECT media_key, media_type, content_expires_at FROM messages
+       WHERE id = ?1 AND workspace_id = ?2 AND media_key IS NOT NULL LIMIT 1`,
+    ).bind(media.id, workspaceId).first<{ media_key: string; media_type: string; content_expires_at: number | null }>();
+  if (!row || (row.content_expires_at !== null && row.content_expires_at <= Date.now())) {
+    throw new ApiError(404, "MEDIA_NOT_FOUND", "Mídia não encontrada.");
+  }
+  const object = await mediaBucket(env).get(row.media_key);
+  if (!object) throw new ApiError(404, "MEDIA_NOT_FOUND", "Mídia não encontrada.");
+  const safeTypes = new Set([
+    "image/jpeg", "image/png", "audio/aac", "audio/mp4", "audio/mpeg", "audio/amr",
+    "audio/ogg", "audio/ogg; codecs=opus",
+  ]);
+  const contentType = row.media_type.toLowerCase().replace(/;\s*codecs=opus$/u, "; codecs=opus");
+  if (!safeTypes.has(contentType)) throw new ApiError(404, "MEDIA_NOT_FOUND", "Mídia não encontrada.");
+  const headers = new Headers({
+    "cache-control": "private, no-store",
+    "content-disposition": "inline",
+    "content-length": String(object.size),
+    "content-type": contentType,
+    "x-content-type-options": "nosniff",
+  });
+  if (object.httpEtag) headers.set("etag", object.httpEtag);
+  return new Response(request.method === "HEAD" ? null : object.body, { headers });
+}
+
 function messagesFromBody(body: Record<string, unknown>): AgentMessage[] {
   if (!Array.isArray(body.messages) || body.messages.length < 1 || body.messages.length > 12) {
     throw new ApiError(400, "INVALID_HISTORY", "Envie de uma a doze mensagens.");
@@ -841,12 +1367,14 @@ async function testAgent(
   const connection = await db.prepare(
     "SELECT 1 AS connected FROM whatsapp_connections WHERE workspace_id = ?1 AND status = 'connected' LIMIT 1",
   ).bind(context.workspace.id).first<{ connected: number }>();
+  const catalog = await catalogRows(db, context.workspace.id);
   const month = await reserveTestReply(db, context.workspace, Boolean(connection), context.isSuper);
   let result: Awaited<ReturnType<typeof runAgentDecision>>;
   try {
     result = await runAgentDecision(env, {
       agent: agentConfig(context.bot),
       messages,
+      catalog: catalog.map(agentCatalogProduct),
       vectorStoreId: context.bot.vector_store_id,
       safetyIdentity: `test:${context.workspace.id}:${umiSession.userId}`,
     });
@@ -869,6 +1397,26 @@ async function testAgent(
   await recordAudit(db, context.workspace.id, umiSession.userId, "agent.test.completed", {
     action: result.decision.action,
   });
+  if (result.decision.action === "reply" && result.decision.productIds.length) {
+    const latestCatalog = await catalogRows(db, context.workspace.id);
+    const byId = new Map(latestCatalog.map((product) => [product.id, product]));
+    const products = result.decision.productIds.flatMap((id) => {
+      const product = byId.get(id);
+      return product ? [product] : [];
+    }).slice(0, 3);
+    if (products.length) {
+      result.decision.replyText = [
+        products.length === 1
+          ? "Aqui estão os dados confirmados deste item:"
+          : "Separei estas opções com dados confirmados do catálogo:",
+        products.map(productTestLine).join("\n"),
+      ].join("\n\n");
+    } else {
+      result.decision.action = "handoff";
+      result.decision.replyText = null;
+      result.decision.reasonCode = "catalog_selection_stale";
+    }
+  }
   return json(result);
 }
 
@@ -897,6 +1445,8 @@ async function listConversations(db: Database, workspaceId: string, url: URL): P
       (SELECT CASE WHEN m.content_expires_at IS NULL OR m.content_expires_at > unixepoch() * 1000
          THEN m.body ELSE NULL END FROM messages m WHERE m.workspace_id = c.workspace_id
        AND m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastMessage,
+      (SELECT m.type FROM messages m WHERE m.workspace_id = c.workspace_id
+       AND m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastMessageType,
       (SELECT m.created_at FROM messages m WHERE m.workspace_id = c.workspace_id
        AND m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastMessageAt,
       l.stage AS qualificationStage, l.summary
@@ -920,12 +1470,23 @@ async function listMessages(db: Database, workspaceId: string, id: string): Prom
     `SELECT id, direction, type,
       CASE WHEN content_expires_at IS NULL OR content_expires_at > unixepoch() * 1000
         THEN body ELSE NULL END AS body,
+      media_type AS mediaType,
+      CASE WHEN media_key IS NOT NULL
+        AND (content_expires_at IS NULL OR content_expires_at > unixepoch() * 1000)
+        THEN 1 ELSE 0 END AS hasMedia,
       status, provider_timestamp AS providerTimestamp,
       content_expires_at AS contentExpiresAt, created_at AS createdAt, updated_at AS updatedAt
      FROM messages WHERE workspace_id = ?1 AND conversation_id = ?2
      ORDER BY created_at DESC, id DESC LIMIT 100`,
   ).bind(workspaceId, id).all<Record<string, unknown>>()).results.reverse();
-  return json({ conversation, messages: rows });
+  return json({
+    conversation,
+    messages: rows.map((row) => ({
+      ...row,
+      hasMedia: undefined,
+      mediaUrl: row.hasMedia ? `/api/media/message/${encodeURIComponent(String(row.id))}` : null,
+    })),
+  });
 }
 
 type HumanConversationRow = {
@@ -991,13 +1552,11 @@ async function sendHumanMessage(
     throw new ApiError(409, "SERVICE_WINDOW_CLOSED", "A janela de atendimento de 24 horas encerrou.");
   }
   const connection = await db.prepare(
-    `SELECT phone_number_id FROM whatsapp_connections
+    `SELECT id, provider, phone_number_id FROM whatsapp_connections
      WHERE workspace_id = ?1 AND status = 'connected' LIMIT 1`,
-  ).bind(context.workspace.id).first<{ phone_number_id: string }>();
+  ).bind(context.workspace.id).first<{ id: string; provider: WhatsAppProvider; phone_number_id: string }>();
   if (!connection) throw new ApiError(409, "WHATSAPP_NOT_CONNECTED", "Conecte o WhatsApp antes de responder.");
-  const accessToken = env.META_SYSTEM_USER_TOKEN?.trim();
-  const apiVersion = env.META_GRAPH_VERSION?.trim();
-  if (!accessToken || !apiVersion) {
+  if (connection.provider === "meta" && (!env.META_SYSTEM_USER_TOKEN?.trim() || !env.META_GRAPH_VERSION?.trim())) {
     throw new AuthConfigurationError("As credenciais de envio da Meta não estão configuradas.");
   }
 
@@ -1053,15 +1612,18 @@ async function sendHumanMessage(
   ).bind(createdAt, id, context.workspace.id).run();
 
   try {
-    const sent = await sendWhatsAppText({
-      apiVersion,
-      phoneNumberId: connection.phone_number_id,
-      accessToken,
+    const sent = await sendWhatsAppTextTransport({
+      env,
+      connection: {
+        id: connection.id,
+        provider: connection.provider,
+        phoneNumberId: connection.phone_number_id,
+      },
       to: conversation.wa_contact_id,
       text,
       lastInboundAt: conversation.last_inbound_at,
-      now: createdAt,
-    }, (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(META_SEND_TIMEOUT_MS) }));
+      fetcher: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(META_SEND_TIMEOUT_MS) }),
+    });
     try {
       await db.prepare(
         `UPDATE messages SET meta_message_id = ?1, status = 'sent', provider_timestamp = ?2,
@@ -1081,7 +1643,7 @@ async function sendHumanMessage(
     }
     return json(humanMessagePayload(messageId, text, "sent", createdAt, createdAt), 201);
   } catch (error) {
-    const status = error instanceof MetaApiError && error.outcome === "unknown" ? "send_unknown" : "failed";
+    const status = error instanceof WhatsAppTransportError && error.outcome === "unknown" ? "send_unknown" : "failed";
     try {
       await db.prepare(
         `UPDATE messages SET status = ?1, updated_at = unixepoch() * 1000
@@ -1093,10 +1655,10 @@ async function sendHumanMessage(
     if (status === "send_unknown") {
       return json(humanMessagePayload(messageId, text, "send_unknown", createdAt, null), 202);
     }
-    if (error instanceof MetaApiError) {
-      throw new ApiError(502, "META_SEND_REJECTED", "O WhatsApp recusou a mensagem.");
+    if (error instanceof WhatsAppTransportError) {
+      throw new ApiError(502, "WHATSAPP_SEND_REJECTED", "O WhatsApp recusou a mensagem.");
     }
-    throw new ApiError(502, "META_SEND_FAILED", "Não foi possível enviar a mensagem.");
+    throw new ApiError(502, "WHATSAPP_SEND_FAILED", "Não foi possível enviar a mensagem.");
   }
 }
 
@@ -1153,9 +1715,10 @@ async function exportAccount(
   };
   const sections = [
     ["knowledgeFiles", "SELECT id, openai_file_id, name, media_type, bytes, status, created_at, updated_at FROM knowledge_files WHERE workspace_id = ?1 ORDER BY created_at, id"],
-    ["whatsappConnections", "SELECT id, waba_id, phone_number_id, display_phone, status, last_webhook_at, connected_at, created_at, updated_at FROM whatsapp_connections WHERE workspace_id = ?1 ORDER BY created_at, id"],
+    ["products", "SELECT id, sku, name, description, price_cents, currency, options_json, available, image_media_type, created_at, updated_at FROM products WHERE workspace_id = ?1 ORDER BY created_at, id"],
+    ["whatsappConnections", "SELECT id, provider, waba_id, phone_number_id, display_phone, status, last_webhook_at, connected_at, created_at, updated_at FROM whatsapp_connections WHERE workspace_id = ?1 ORDER BY created_at, id"],
     ["conversations", "SELECT * FROM conversations WHERE workspace_id = ?1 ORDER BY created_at, id"],
-    ["messages", `SELECT id, conversation_id, meta_message_id, direction, type,
+    ["messages", `SELECT id, conversation_id, meta_message_id, direction, type, media_type,
       CASE WHEN content_expires_at IS NULL OR content_expires_at > unixepoch() * 1000
         THEN body ELSE NULL END AS body,
       status, provider_timestamp, content_expires_at, created_at, updated_at
@@ -1292,6 +1855,7 @@ async function deleteAccount(
   } else if (files.length) {
     throw new ApiError(409, "ACCOUNT_CLEANUP_FAILED", "A base de conhecimento está inconsistente. Fale com o suporte.");
   }
+  await deleteWorkspaceMedia(env, context.workspace.id);
   const deletedEmail = `deleted-${crypto.randomUUID()}@invalid.umi`;
   const now = Date.now();
   await db.batch([
@@ -1308,6 +1872,7 @@ async function deleteAccount(
     db.prepare("DELETE FROM usage_monthly WHERE workspace_id = ?1").bind(context.workspace.id),
     db.prepare("DELETE FROM message_templates WHERE workspace_id = ?1").bind(context.workspace.id),
     db.prepare("DELETE FROM whatsapp_connections WHERE workspace_id = ?1").bind(context.workspace.id),
+    db.prepare("DELETE FROM products WHERE workspace_id = ?1").bind(context.workspace.id),
     db.prepare("DELETE FROM conversations WHERE workspace_id = ?1").bind(context.workspace.id),
     db.prepare("DELETE FROM bots WHERE workspace_id = ?1").bind(context.workspace.id),
     db.prepare(
@@ -1370,6 +1935,19 @@ export async function handlePrivateApi(request: Request, env: Env): Promise<Resp
         ? await testAgent(request, db, env, umiSession, context)
         : methodNotAllowed("POST");
     }
+    if (path === "/api/catalog") {
+      if (request.method === "GET") return await listCatalog(db, context.workspace.id);
+      if (request.method === "POST") return await createProduct(request, db, env, context);
+      return methodNotAllowed("GET", "POST");
+    }
+    const catalogProductId = productId(path);
+    if (catalogProductId) {
+      if (request.method === "PATCH") return await updateProduct(request, db, env, context, catalogProductId);
+      if (request.method === "DELETE") return await removeProduct(db, env, context, catalogProductId);
+      return methodNotAllowed("PATCH", "DELETE");
+    }
+    const media = mediaId(path);
+    if (media) return await servePrivateMedia(request, db, env, context.workspace.id, media);
     if (path === "/api/conversations") {
       return request.method === "GET"
         ? await listConversations(db, context.workspace.id, url)
@@ -1404,6 +1982,9 @@ export async function handlePrivateApi(request: Request, env: Env): Promise<Resp
     if (path.startsWith("/api/conversations/")) {
       throw new ApiError(400, "INVALID_CONVERSATION_ID", "Identificador da conversa inválido.");
     }
+    if (path.startsWith("/api/catalog/") || path.startsWith("/api/media/")) {
+      throw new ApiError(400, "INVALID_RESOURCE_ID", "Identificador inválido.");
+    }
     return null;
   } catch (error) {
     if (error instanceof ApiError) return fail(error.status, error.code, error.message);
@@ -1414,7 +1995,7 @@ export async function handlePrivateApi(request: Request, env: Env): Promise<Resp
       return fail(status, error.code, error.message);
     }
     if (error instanceof OpenAIError) return openAIResponse(error);
-    if (error instanceof MetaApiError || error instanceof AsaasApiError) {
+    if (error instanceof WhatsAppTransportError || error instanceof AsaasApiError) {
       return fail(502, "PROVIDER_ERROR", "Não foi possível encerrar todas as integrações externas.");
     }
     if (error instanceof AuthConfigurationError) {

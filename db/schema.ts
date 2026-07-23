@@ -218,6 +218,61 @@ export const knowledgeFiles = sqliteTable(
   ]
 );
 
+export const products = sqliteTable(
+  "products",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    sku: text("sku"),
+    name: text("name").notNull(),
+    description: text("description"),
+    priceCents: integer("price_cents").notNull(),
+    currency: text("currency").notNull().default("BRL"),
+    optionsJson: text("options_json", { mode: "json" }).$type<string[]>(),
+    available: integer("available", { mode: "boolean" })
+      .notNull()
+      .default(true),
+    imageKey: text("image_key").notNull(),
+    imageMediaType: text("image_media_type").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .default(nowMs),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .notNull()
+      .default(nowMs),
+  },
+  (table) => [
+    uniqueIndex("products_workspace_sku_unique").on(
+      table.workspaceId,
+      table.sku
+    ),
+    index("products_workspace_available_updated_idx").on(
+      table.workspaceId,
+      table.available,
+      table.updatedAt
+    ),
+    index("products_workspace_name_idx").on(table.workspaceId, table.name),
+    check("products_name_check", sql`length(trim(${table.name})) > 0`),
+    check(
+      "products_sku_check",
+      sql`${table.sku} is null or length(trim(${table.sku})) > 0`
+    ),
+    check("products_price_cents_check", sql`${table.priceCents} >= 0`),
+    check("products_currency_check", sql`${table.currency} = 'BRL'`),
+    check(
+      "products_options_json_check",
+      sql`${table.optionsJson} is null or json_valid(${table.optionsJson})`
+    ),
+    check("products_available_check", sql`${table.available} in (0, 1)`),
+    check(
+      "products_image_check",
+      sql`length(trim(${table.imageKey})) > 0 and ${table.imageMediaType} like 'image/%'`
+    ),
+  ]
+);
+
 export const whatsappConnections = sqliteTable(
   "whatsapp_connections",
   {
@@ -228,6 +283,7 @@ export const whatsappConnections = sqliteTable(
     wabaId: text("waba_id").notNull(),
     phoneNumberId: text("phone_number_id").notNull(),
     displayPhone: text("display_phone").notNull(),
+    provider: text("provider").notNull().default("meta"),
     status: text("status").notNull().default("pending"),
     lastWebhookAt: integer("last_webhook_at", { mode: "timestamp_ms" }),
     connectedAt: integer("connected_at", { mode: "timestamp_ms" }),
@@ -245,6 +301,10 @@ export const whatsappConnections = sqliteTable(
     uniqueIndex("whatsapp_connections_waba_id_unique").on(table.wabaId),
     uniqueIndex("whatsapp_connections_phone_number_id_unique").on(
       table.phoneNumberId
+    ),
+    check(
+      "whatsapp_connections_provider_check",
+      sql`${table.provider} in ('meta', 'baileys')`
     ),
     check(
       "whatsapp_connections_status_check",
@@ -275,6 +335,9 @@ export const conversations = sqliteTable(
       mode: "timestamp_ms",
     }),
     disclosureSentAt: integer("disclosure_sent_at", { mode: "timestamp_ms" }),
+    audioDisclosureSentAt: integer("audio_disclosure_sent_at", {
+      mode: "timestamp_ms",
+    }),
     lastInboundAt: integer("last_inbound_at", { mode: "timestamp_ms" }),
     windowExpiresAt: integer("window_expires_at", { mode: "timestamp_ms" }),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
@@ -312,6 +375,10 @@ export const messages = sqliteTable(
     workspaceId: text("workspace_id").notNull(),
     conversationId: text("conversation_id").notNull(),
     metaMessageId: text("meta_message_id"),
+    providerMediaId: text("provider_media_id"),
+    providerMediaSha256: text("provider_media_sha256"),
+    mediaKey: text("media_key"),
+    mediaType: text("media_type"),
     direction: text("direction").notNull(),
     type: text("type").notNull().default("text"),
     body: text("body"),
@@ -345,7 +412,7 @@ export const messages = sqliteTable(
     ),
     check(
       "messages_type_check",
-      sql`${table.type} in ('text', 'template', 'unsupported')`
+      sql`${table.type} in ('text', 'image', 'audio', 'template', 'unsupported')`
     ),
     check(
       "messages_status_check",
@@ -571,7 +638,7 @@ export const webhookEvents = sqliteTable(
     index("webhook_events_workspace_idx").on(table.workspaceId),
     check(
       "webhook_events_provider_check",
-      sql`${table.provider} in ('meta', 'asaas')`
+      sql`${table.provider} in ('meta', 'baileys', 'asaas')`
     ),
     check(
       "webhook_events_status_check",

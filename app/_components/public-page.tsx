@@ -58,7 +58,7 @@ export function PublicPage({ page, children }: { page: PublicPageData; children?
     <main className={`public-site ${page.legal ? "public-site-legal" : ""}`}>
       <nav className="topnav public-nav" aria-label="Navegação principal">
         <Link className="brand-button" href="/" aria-label="Umi, página inicial"><Brand /></Link>
-        <div className="nav-links"><Link href="/agente-ia-whatsapp">Produto</Link><Link href="/para/servicos">Para serviços</Link><Link href="/precos">Preços</Link></div>
+        <div className="nav-links"><Link href="/agente-ia-whatsapp">Produto</Link><Link href="/catalogo-whatsapp">Catálogo</Link><Link href="/para/servicos">Para serviços</Link><Link href="/precos">Preços</Link></div>
         <div className="nav-actions"><Link className="button button-ghost" href="/login">Entrar</Link><Link className="button button-primary" href="/login">Criar meu agente</Link></div>
       </nav>
 
@@ -87,7 +87,7 @@ export function PublicPage({ page, children }: { page: PublicPageData; children?
         {!page.legal ? <section className="public-cta"><span className="section-kicker">Teste assistido</span><h2>{page.cta ?? "Crie seu agente e teste antes de conectar."}</h2><Link className="button button-coral button-large" href="/login">Criar meu agente grátis →</Link><p>14 dias ou 100 respostas. Sem cartão.</p></section> : null}
       </article>
 
-      <footer className="site-footer public-footer"><Link className="brand-button" href="/"><Brand /></Link><div className="footer-links"><Link href="/precos">Preços</Link><Link href="/privacidade">Privacidade</Link><Link href="/termos">Termos</Link><Link href="/dpa">DPA</Link><Link href="/suporte">Suporte</Link></div><span>© 2026 Umi</span></footer>
+      <footer className="site-footer public-footer"><Link className="brand-button" href="/"><Brand /></Link><div className="footer-links"><Link href="/catalogo-whatsapp">Catálogo</Link><Link href="/precos">Preços</Link><Link href="/privacidade">Privacidade</Link><Link href="/termos">Termos</Link><Link href="/dpa">DPA</Link><Link href="/suporte">Suporte</Link></div><span>© 2026 Umi</span></footer>
       {faqSchema ? <script type="application/ld+json">{JSON.stringify(faqSchema)}</script> : null}
     </main>
   );

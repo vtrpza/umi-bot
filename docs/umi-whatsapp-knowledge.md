@@ -1,16 +1,16 @@
 # Umi — base de conhecimento para atendimento no WhatsApp
 
-Atualizado em 21 de julho de 2026. Esta base descreve a oferta do piloto assistido da Umi. Condições fora do que está escrito aqui devem ser confirmadas por uma pessoa da equipe.
+Atualizado em 22 de julho de 2026. Esta base descreve a oferta da Umi. Condições fora do que está escrito aqui devem ser confirmadas por uma pessoa da equipe.
 
 ## O que é a Umi
 
-A Umi é um agente de IA para o WhatsApp oficial de pequenas empresas brasileiras de serviços. Ela aprende com as informações e os documentos da empresa, responde dúvidas em texto, qualifica oportunidades e chama uma pessoa quando necessário.
+A Umi é um agente de IA para o WhatsApp de pequenas empresas brasileiras. Ela aprende com as informações, os documentos e o catálogo da empresa, entende textos, imagens, mensagens de voz e áudios compatíveis, qualifica oportunidades e chama uma pessoa quando necessário.
 
 A configuração é guiada pelo celular, sem código e sem construtor de fluxos. O proprietário acompanha as conversas em uma inbox e pode assumir ou devolver o atendimento ao agente quando quiser.
 
 ## Para quem é
 
-A Umi foi criada inicialmente para empresas brasileiras de serviços que:
+A Umi foi criada inicialmente para empresas brasileiras de serviços e comércio que:
 
 - têm de 2 a 20 colaboradores;
 - usam um número principal de WhatsApp;
@@ -18,15 +18,17 @@ A Umi foi criada inicialmente para empresas brasileiras de serviços que:
 - recebem leads de Instagram, Google, indicação ou anúncios Click-to-WhatsApp;
 - querem responder dúvidas repetidas e qualificar clientes antes do atendimento humano.
 
-Os segmentos iniciais incluem beleza e estética não médica, escolas e autoescolas, imobiliárias, manutenção residencial e serviços profissionais não regulados.
+Os segmentos iniciais incluem moda e varejo com catálogo, beleza e estética não médica, escolas e autoescolas, imobiliárias, manutenção residencial e serviços profissionais não regulados.
 
 O piloto não atende saúde clínica, aconselhamento jurídico ou financeiro, crédito, emprego, serviços para menores, emergências, política ou apostas.
 
 ## O que está incluído
 
 - Um proprietário, um agente de IA e um número de WhatsApp por conta.
-- Integração pela API oficial do WhatsApp da Meta.
-- Atendimento de mensagens de texto.
+- Conexão guiada do número de WhatsApp pelo painel.
+- Atendimento de mensagens de texto, imagens, voz OGG/Opus e áudios MP3/MP4. AAC/AMR ficam disponíveis na inbox e seguem para uma pessoa no MVP.
+- Catálogo de produtos com fotos reais, preço, opções e disponibilidade.
+- Respostas com texto, fotos cadastradas ou áudio com voz de IA.
 - Base de conhecimento com arquivos PDF, DOCX, TXT e Markdown.
 - Até três perguntas de qualificação, feitas de forma natural.
 - Respostas apoiadas nos materiais enviados pela empresa.
@@ -36,18 +38,17 @@ O piloto não atende saúde clínica, aconselhamento jurídico ou financeiro, cr
 
 ## O que não está incluído no piloto
 
-A Umi ainda não oferece CRM completo, agenda, campanhas, disparos, voz, imagens, áudio, múltiplos usuários, múltiplos números, múltiplos agentes, integrações genéricas ou cobrança dos clientes finais da empresa.
-
-A Umi não usa QR code, espelhamento do WhatsApp Web nem integrações não oficiais.
+A Umi ainda não oferece CRM completo, agenda, campanhas, disparos, múltiplos usuários, múltiplos números, múltiplos agentes, carrinho, pedido, pagamento dos clientes finais, integração com ERP, sincronização automática de estoque ou geração de imagens.
 
 ## Como funciona
 
 1. O proprietário cria a conta com Google.
 2. Conta sobre o negócio e define o comportamento do agente.
 3. Envia documentos, FAQs, políticas e outras informações confirmadas.
-4. Testa a conversa antes de publicar.
-5. Conecta um número elegível pela autorização oficial da Meta.
-6. Acompanha as conversas e assume o atendimento quando precisar.
+4. Se vende produtos, cadastra fotos, nomes, preços, opções e disponibilidade no catálogo.
+5. Testa a conversa antes de publicar.
+6. Conecta o número de WhatsApp seguindo as instruções do painel.
+7. Acompanha as conversas e assume o atendimento quando precisar.
 
 O teste gratuito começa somente depois que o WhatsApp é conectado com sucesso.
 
@@ -57,27 +58,27 @@ Todos os planos incluem um agente, um número, inbox, qualificação, handoff hu
 
 | Plano | Mensal | Anual antecipado | Respostas de IA por mês | Conhecimento | Suporte |
 |---|---:|---:|---:|---:|---|
-| Essencial | R$ 149 | R$ 1.490 | 600 | 10 arquivos, até 25 MB | resposta em até 2 dias úteis |
-| Pro | R$ 299 | R$ 2.990 | 1.500 | 50 arquivos, até 100 MB | resposta em 1 dia útil e revisão de lançamento |
-| Escala | R$ 599 | R$ 5.990 | 3.000 | 100 arquivos, até 250 MB | prioridade, com alvo de 4 horas úteis |
+| Essencial | R$ 196,68 | R$ 1.966,80 | 600 | 10 arquivos, até 25 MB | resposta em até 2 dias úteis |
+| Pro | R$ 394,68 | R$ 3.946,80 | 1.500 | 50 arquivos, até 100 MB | resposta em 1 dia útil e revisão de lançamento |
+| Escala | R$ 790,68 | R$ 7.906,80 | 3.000 | 100 arquivos, até 250 MB | prioridade, com alvo de 4 horas úteis |
 
 O teste gratuito dura 14 dias ou 100 respostas de IA, o que acontecer primeiro, e não exige cartão.
 
 Ao atingir a franquia mensal, o agente pausa novas respostas automáticas e encaminha o atendimento para uma pessoa. Não há cobrança automática por excedente no piloto.
 
-As tarifas cobradas pela Meta não estão incluídas nos planos da Umi. Elas são pagas separadamente pelo cliente e podem variar conforme as regras da plataforma.
+Custos variáveis adicionais, quando existirem para o método de conexão utilizado, são informados durante a contratação.
 
 O setup assistido custa R$ 490 e é gratuito para os dez primeiros pilotos. Condições especiais, descontos ou exceções precisam ser confirmados por uma pessoa da equipe.
 
-## WhatsApp oficial e elegibilidade
+## Conexão do WhatsApp
 
-A conexão usa a WhatsApp Cloud API e o fluxo oficial de autorização da Meta. A senha do WhatsApp não é entregue à Umi.
+A conexão é guiada pelo painel. A senha do WhatsApp não é entregue à Umi.
 
-O uso de um número atual, a migração e a possibilidade de manter o WhatsApp Business App funcionando junto da API dependem da elegibilidade definida pela Meta. A Umi não promete Coexistence para todas as contas.
+O número precisa ser brasileiro, estar sob controle da empresa e ser compatível com o método apresentado no painel.
 
 ## Controle humano
 
-O cliente final pode escrever **HUMANO** para pedir atendimento de uma pessoa. O agente também deve transferir a conversa quando faltar informação confiável, houver urgência, reclamação sensível, mídia não suportada ou assunto fora do escopo.
+O cliente final pode escrever **HUMANO** para pedir atendimento de uma pessoa. O agente também deve transferir a conversa quando faltar informação confiável, houver urgência, reclamação sensível, arquivo corrompido ou formato não suportado, ou assunto fora do escopo.
 
 A Umi ajuda a equipe, mas não substitui decisões humanas, compromissos comerciais ou atendimento de situações sensíveis.
 
@@ -85,7 +86,7 @@ A Umi ajuda a equipe, mas não substitui decisões humanas, compromissos comerci
 
 A primeira interação informa que o atendimento é operado com IA, que a IA pode errar e que senhas ou dados de cartão não devem ser enviados.
 
-A empresa cliente controla as conversas de seus próprios clientes. A Umi processa esses dados apenas para prestar, proteger e dar suporte ao serviço. Cloudflare hospeda a aplicação, OpenAI processa respostas, Meta transporta mensagens e Asaas processa a assinatura.
+A empresa cliente controla as conversas de seus próprios clientes. A Umi processa texto, imagens, áudios e transcrições de conversa por até 24 horas para prestar, proteger e dar suporte ao serviço. Fotos do catálogo permanecem até o produto ou a conta ser excluído. Cloudflare hospeda a aplicação, OpenAI processa recursos de IA, o WhatsApp transporta mensagens e o Asaas processa a assinatura.
 
 Pedidos específicos sobre contrato, LGPD, exclusão, incidente de segurança ou tratamento de dados devem ser encaminhados para uma pessoa da equipe.
 
@@ -103,17 +104,29 @@ Sim. O agente consulta os materiais enviados pela empresa antes de responder fat
 
 Sim. O onboarding inclui uma conversa de teste. O período gratuito de 14 dias ou 100 respostas começa apenas depois da conexão bem-sucedida do WhatsApp.
 
-### A integração é oficial?
+### Como conecto o WhatsApp?
 
-Sim. A Umi usa a API oficial do WhatsApp da Meta. Não usa QR code nem WhatsApp Web espelhado.
+O painel mostra o método disponível e orienta cada etapa, sem exigir conhecimento técnico.
 
 ### Posso usar meu número atual?
 
-Talvez. Isso depende da situação e da elegibilidade do número na Meta. A equipe precisa analisar antes de confirmar migração ou Coexistence.
+Sim, desde que seja um número brasileiro sob controle da empresa e compatível com o método apresentado no painel.
 
 ### A Umi agenda horários ou faz cobranças dos meus clientes?
 
 Não no piloto. Agenda, CRM completo e cobrança do consumidor final estão fora do escopo atual.
+
+### A Umi entende fotos e áudios?
+
+Sim. O cliente pode enviar uma imagem, mensagem de voz OGG/Opus ou áudio MP3/MP4. A Umi usa esse conteúdo para entender o pedido e, quando houver catálogo, procurar produtos semelhantes entre os itens cadastrados. AAC/AMR ficam disponíveis na inbox e são encaminhados para uma pessoa no MVP.
+
+### A Umi envia fotos e responde em áudio?
+
+Sim. Ela pode enviar fotos reais cadastradas com preço e disponibilidade confirmados, além de responder com voz de IA. Antes do primeiro áudio, a conversa informa que a voz é gerada por IA. A Umi não gera imagens.
+
+### O cliente pode comprar e pagar pelo bot?
+
+Não no MVP. A Umi apresenta produtos e pode chamar uma pessoa, mas não mantém carrinho, não fecha pedidos, não recebe pagamentos do consumidor e não sincroniza estoque com ERP.
 
 ### Posso assumir uma conversa?
 
@@ -123,20 +136,20 @@ Sim. A equipe acompanha a inbox, assume a conversa e pode devolvê-la ao agente 
 
 As novas respostas automáticas são pausadas e o atendimento é encaminhado para uma pessoa. Não há excedente cobrado automaticamente no piloto.
 
-### As tarifas da Meta estão incluídas?
+### Existem custos adicionais por mensagem?
 
-Não. Quando aplicáveis, são cobradas separadamente pela Meta.
+Quando o método de conexão tiver custo variável, isso será informado durante a contratação.
 
 ### Como começar?
 
-Crie a conta, configure o agente, envie ao menos uma fonte de conhecimento, faça um teste e conecte um número elegível do WhatsApp. Se houver dúvida de elegibilidade ou contratação, solicite atendimento humano.
+Crie a conta, configure o agente, envie ao menos uma fonte de conhecimento, faça um teste e conecte o WhatsApp. Se houver dúvida sobre a conexão ou contratação, solicite atendimento humano.
 
 ## Quando encaminhar para uma pessoa da Umi
 
 Encaminhar pedidos sobre:
 
 - descontos, propostas personalizadas ou exceções comerciais;
-- confirmação de elegibilidade, migração ou Coexistence de um número;
+- dúvidas sobre conexão ou troca do número;
 - integrações ou recursos que não estejam descritos nesta base;
 - contrato, DPA, LGPD, exclusão ou incidente de segurança;
 - falha de conexão, cobrança, assinatura ou comportamento inesperado do agente;

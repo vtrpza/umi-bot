@@ -47,13 +47,13 @@ test("Embedded Signup desfaz a inscrição Meta quando a persistência posterior
   );
 });
 
-test("consumer persiste a decisão antes dos efeitos e coalesce por ordem Meta", () => {
-  const processStart = source.indexOf("async function processMetaInbound");
+test("consumer compartilhado persiste a decisão antes dos efeitos e coalesce por ordem", () => {
+  const processStart = source.indexOf("async function processWhatsAppInbound");
   const processEnd = source.indexOf("async function processAsaasEntitlement", processStart);
   const inbound = source.slice(processStart, processEnd);
   const model = inbound.indexOf("await runAgentDecision");
   const persisted = inbound.indexOf("await persistAgentResult", model);
-  const usage = inbound.indexOf("await addUsageOnce", persisted);
+  const usage = inbound.indexOf("await recordAgentUsage", persisted);
   const lead = inbound.indexOf("await saveLead", usage);
 
   assert.ok(model > -1 && persisted > model && usage > persisted && lead > usage);
@@ -81,11 +81,15 @@ test("Asaas ordena transições por evento sem deslocar o período e isola assin
   assert.match(source, /max\(coalesce\(billing_accounts\.current_period_end, 0\), excluded\.current_period_end\)/);
 });
 
-test("quota soma testes e respostas e falha OpenAI termina em handoff", () => {
+test("quota soma testes e respostas e falha persistente termina em handoff", () => {
   assert.match(source, /sum\(ai_replies \+ test_replies\)/);
   assert.match(source, /ai_replies \+ test_replies < \?3/);
-  assert.match(source, /error instanceof OpenAIError[\s\S]*claim\.attempts >= 2/);
-  assert.match(source, /await releaseAiReply/);
+  assert.match(source, /event\.kind\.endsWith\("\.message\.received"\) && claim\.attempts >= 2/);
+  assert.match(source, /const storedResult = await persistedAgentResult\(db, event\)/);
+  assert.match(source, /if \(storedResult\)[\s\S]*await recordAgentUsage[\s\S]*USAGE_RECONCILIATION_FAILED[\s\S]*message\.retry/);
+  assert.match(source, /const recoveredResult = await persistedAgentResult[\s\S]*await recordAgentUsage/);
+  assert.match(source, /else \{[\s\S]*await releaseAiReply/);
+  assert.match(source, /if \(!reservation\) return/);
   assert.match(source, /message\.ack\(\);[\s\S]*continue;/);
-  assert.doesNotMatch(source, /unsupported_media[\s\S]{0,240}sendMetaReply/);
+  assert.doesNotMatch(source, /unsupported_media[\s\S]{0,240}sendWhatsAppReply/);
 });

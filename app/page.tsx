@@ -2,6 +2,7 @@
 
 import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import Image from "next/image";
 
 type View = "landing" | "dashboard" | "wizard" | "inbox" | "settings" | "admin";
 type Role = "assistant" | "user";
@@ -54,8 +55,32 @@ type ConversationMessage = {
   id: string;
   direction: "inbound" | "outbound";
   body: string | null;
+  type?: "text" | "image" | "audio" | "template" | "unsupported";
+  mediaUrl?: string | null;
+  mediaType?: string | null;
   status: string;
   createdAt: number;
+};
+
+type CatalogProduct = {
+  id: string;
+  name: string;
+  sku: string | null;
+  description: string | null;
+  priceCents: number;
+  options: string[];
+  available: boolean;
+  imageUrl: string | null;
+  updatedAt?: number;
+};
+
+type ProductForm = {
+  name: string;
+  sku: string;
+  description: string;
+  price: string;
+  options: string;
+  available: boolean;
 };
 
 type AdminOverview = {
@@ -105,6 +130,17 @@ declare global {
 let metaSdkPromise: Promise<MetaSdk> | null = null;
 
 const steps = ["Negócio", "Conhecimento", "Comportamento", "Teste", "WhatsApp"];
+
+const emptyProductForm: ProductForm = {
+  name: "",
+  sku: "",
+  description: "",
+  price: "",
+  options: "",
+  available: true,
+};
+
+const brl = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
 
 const toolOptions = [
   {
@@ -158,12 +194,12 @@ function loadMetaSdk(appId: string): Promise<MetaSdk> {
   const promise = new Promise<MetaSdk>((resolve, reject) => {
     const timeout = window.setTimeout(() => {
       document.getElementById("facebook-jssdk")?.remove();
-      reject(new Error("A conexão da Meta demorou demais para carregar."));
+      reject(new Error("A conexão do WhatsApp demorou demais para carregar."));
     }, 15_000);
     const initialize = () => {
       window.clearTimeout(timeout);
       if (!window.FB) {
-        reject(new Error("O SDK da Meta não ficou disponível."));
+        reject(new Error("A conexão do WhatsApp não ficou disponível."));
         return;
       }
       window.FB.init({ appId, cookie: true, xfbml: false });
@@ -179,7 +215,7 @@ function loadMetaSdk(appId: string): Promise<MetaSdk> {
       existing.addEventListener("load", initialize, { once: true });
       existing.addEventListener("error", () => {
         window.clearTimeout(timeout);
-        reject(new Error("Não foi possível carregar a conexão da Meta."));
+        reject(new Error("Não foi possível carregar a conexão do WhatsApp."));
       }, { once: true });
       return;
     }
@@ -192,7 +228,7 @@ function loadMetaSdk(appId: string): Promise<MetaSdk> {
     script.onerror = () => {
       window.clearTimeout(timeout);
       script.remove();
-      reject(new Error("Não foi possível carregar a conexão da Meta."));
+      reject(new Error("Não foi possível carregar a conexão do WhatsApp."));
     };
     document.head.appendChild(script);
   }).catch((error) => {
@@ -226,7 +262,7 @@ function runEmbeddedSignup(sdk: MetaSdk, loginOptions: Record<string, unknown>):
       if (!record(value) || value.type !== "WA_EMBEDDED_SIGNUP") return;
       if (value.event === "CANCEL" || value.event === "ERROR") {
         cleanup();
-        reject(new Error("A conexão do WhatsApp foi cancelada na Meta."));
+        reject(new Error("A conexão do WhatsApp foi cancelada."));
         return;
       }
       if (value.event !== "FINISH" || !record(value.data)) return;
@@ -238,7 +274,7 @@ function runEmbeddedSignup(sdk: MetaSdk, loginOptions: Record<string, unknown>):
     };
     timeout = window.setTimeout(() => {
       cleanup();
-      reject(new Error("A conexão da Meta expirou. Tente novamente."));
+      reject(new Error("A conexão do WhatsApp expirou. Tente novamente."));
     }, 9 * 60_000);
     window.addEventListener("message", onMessage);
     sdk.login((response) => {
@@ -288,12 +324,25 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
   const [sourceText, setSourceText] = useState("");
   const [knowledgeError, setKnowledgeError] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [products, setProducts] = useState<CatalogProduct[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(initialView !== "landing");
+  const [catalogError, setCatalogError] = useState("");
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [deletingProductId, setDeletingProductId] = useState("");
+  const [editingProductId, setEditingProductId] = useState<string | null>(null);
+  const [productForm, setProductForm] = useState<ProductForm>(emptyProductForm);
+  const [productPhoto, setProductPhoto] = useState<File | null>(null);
+  const productPhotoRef = useRef<HTMLInputElement>(null);
+  const catalogFormRef = useRef<HTMLFormElement>(null);
+  const productCreateKeyRef = useRef("");
   const enabledTools = ["transferir_humano"];
   const [messages, setMessages] = useState<Message[]>([]);
   const [testInput, setTestInput] = useState("");
   const [typing, setTyping] = useState(false);
   const [chatError, setChatError] = useState("");
-  const [whatsappState, setWhatsappState] = useState<"idle" | "connecting" | "connected" | "error">("idle");
+  const [whatsappState, setWhatsappState] = useState<"idle" | "connecting" | "qr" | "reconnecting" | "connected" | "error">("idle");
+  const [whatsappMethod, setWhatsappMethod] = useState<"qr" | "embedded_signup" | null>(null);
+  const [whatsappQr, setWhatsappQr] = useState<string | null>(null);
   const [whatsappError, setWhatsappError] = useState("");
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [inboxLoading, setInboxLoading] = useState(false);
@@ -331,19 +380,20 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
   const progress = useMemo(() => `${((step + 1) / steps.length) * 100}%`, [step]);
   const canContinue = step === 0
     ? Boolean(draft.name.trim() && draft.company.trim() && draft.objective.trim())
+    : step === 1 ? Boolean(sources.length || products.length)
     : step === 2 ? qualificationQuestions.some((question) => question.trim()) : true;
   const lastAssistant = useMemo(
     () => [...messages].reverse().find((message) => message.role === "assistant"),
     [messages],
   );
   const identityReady = Boolean(draft.name.trim() && draft.company.trim() && draft.objective.trim());
-  const knowledgeReady = sources.length > 0;
+  const knowledgeReady = sources.length > 0 || products.length > 0;
   const behaviorReady = qualificationQuestions.some((question) => question.trim()) && enabledTools.includes("transferir_humano");
   const testReady = messages.some((message) => message.role === "assistant");
   const whatsappReady = whatsappState === "connected";
   const readiness = [identityReady, knowledgeReady, behaviorReady, testReady, whatsappReady].filter(Boolean).length * 20;
   const nextStep = !identityReady ? 0 : !knowledgeReady ? 1 : !behaviorReady ? 2 : !testReady ? 3 : 4;
-  const nextAction = ["Conte sobre seu negócio", "Adicione uma fonte de conhecimento", "Revise a qualificação", "Teste uma conversa", "Conecte o WhatsApp oficial"][nextStep];
+  const nextAction = ["Conte sobre seu negócio", "Adicione uma fonte ou produto", "Revise a qualificação", "Teste uma conversa", "Conecte o WhatsApp"][nextStep];
   const aiUsageRatio = aiUsage?.limit ? aiUsage.used / aiUsage.limit : 0;
   const aiUsageState = aiUsageRatio >= 1 ? "paused" : aiUsageRatio >= 0.8 ? "warning" : "normal";
 
@@ -357,17 +407,24 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
       }
       if (!meResponse.ok) throw new Error(await responseError(meResponse));
       const me = (await meResponse.json()) as { user: { isSuper: boolean }; access: { tier: "super" | "customer"; unlimited: boolean }; agent: { name: string; companyName: string; businessDescription: string; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null }; whatsapp: { status?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } } };
-      const knowledgeResponse = await fetch("/api/agent/knowledge", { signal: controller.signal, credentials: "include" });
+      const [knowledgeResponse, catalogResponse] = await Promise.all([
+        fetch("/api/agent/knowledge", { signal: controller.signal, credentials: "include" }),
+        fetch("/api/catalog", { signal: controller.signal, credentials: "include" }),
+      ]);
       if (!knowledgeResponse.ok) throw new Error(await responseError(knowledgeResponse));
       const knowledge = (await knowledgeResponse.json()) as { files: ApiKnowledgeFile[] };
-      return { me, knowledge };
+      let catalog: { products: CatalogProduct[] } = { products: [] };
+      if (catalogResponse.ok) catalog = (await catalogResponse.json()) as { products: CatalogProduct[] };
+      else setCatalogError(await responseError(catalogResponse));
+      return { me, knowledge, catalog };
     }).then((payload) => {
       if (!payload) return;
       const { agent } = payload.me;
-      const { knowledge } = payload;
+      const { knowledge, catalog } = payload;
       setDraft({ name: agent.name, company: agent.companyName, objective: agent.businessDescription, tone: agent.tone, instructions: agent.instructions, privacyUrl: agent.privacyUrl ?? "" });
       setQualificationQuestions(agent.qualificationQuestions.length ? agent.qualificationQuestions.slice(0, 3) : ["", "", ""]);
       setSources(knowledge.files.map((file) => ({ id: file.id, fileId: file.fileId, name: file.name, status: file.status === "ready" ? "ready" : file.status === "failed" ? "error" : "indexing" })));
+      setProducts(catalog.products ?? []);
       setWhatsappState(payload.me.whatsapp?.status === "connected" ? "connected" : "idle");
       setCurrentPlan(payload.me.workspace.planCode ?? "trial");
       setIsSuper(payload.me.user.isSuper && payload.me.access.tier === "super" && payload.me.access.unlimited);
@@ -381,10 +438,57 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
       if (error instanceof DOMException && error.name === "AbortError") return;
       setAgentError(error instanceof Error ? error.message : "Não foi possível carregar seu agente.");
     }).finally(() => {
-      if (!controller.signal.aborted) setAccountLoaded(true);
+      if (!controller.signal.aborted) {
+        setAccountLoaded(true);
+        setCatalogLoading(false);
+      }
     });
     return () => controller.abort();
   }, [initialView]);
+
+  useEffect(() => {
+    if (whatsappMethod !== "qr" || ["idle", "connected", "error"].includes(whatsappState)) return;
+    let stopped = false;
+    const poll = async () => {
+      try {
+        const response = await fetch("/api/whatsapp/connect/status", { credentials: "include", cache: "no-store" });
+        if (!response.ok) throw new Error(await responseError(response));
+        const status = (await response.json()) as {
+          status?: string;
+          connected?: boolean;
+          qr?: string | null;
+          error?: string | null;
+        };
+        if (stopped) return;
+        setWhatsappQr(status.qr ?? null);
+        if (status.connected || status.status === "connected") {
+          const completed = await fetch("/api/whatsapp/connect/complete", { method: "POST", credentials: "include" });
+          if (!completed.ok) throw new Error(await responseError(completed));
+          setWhatsappState("connected");
+          setWhatsappError("");
+        } else if (status.status === "reconnecting") {
+          setWhatsappState("reconnecting");
+          setWhatsappError(status.error ?? "Reconectando o WhatsApp…");
+        } else if (status.status === "failed") {
+          setWhatsappState("error");
+          setWhatsappError(status.error ?? "Não foi possível conectar o WhatsApp.");
+        } else {
+          setWhatsappState(status.qr ? "qr" : "connecting");
+        }
+      } catch (error) {
+        if (!stopped) {
+          setWhatsappState("reconnecting");
+          setWhatsappError(error instanceof Error ? error.message : "A conexão está sendo restabelecida.");
+        }
+      }
+    };
+    void poll();
+    const interval = window.setInterval(() => void poll(), 2_000);
+    return () => {
+      stopped = true;
+      window.clearInterval(interval);
+    };
+  }, [whatsappMethod, whatsappState]);
 
   useEffect(() => {
     if (view !== "admin" || !accountLoaded) return;
@@ -450,23 +554,143 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
     setQualificationQuestions((current) => current.map((question, questionIndex) => questionIndex === index ? value : question));
   }
 
+  function resetProductForm() {
+    setEditingProductId(null);
+    setProductForm(emptyProductForm);
+    setProductPhoto(null);
+    productCreateKeyRef.current = "";
+    if (productPhotoRef.current) productPhotoRef.current.value = "";
+  }
+
+  function editProduct(product: CatalogProduct) {
+    setEditingProductId(product.id);
+    setProductForm({
+      name: product.name,
+      sku: product.sku ?? "",
+      description: product.description ?? "",
+      price: (product.priceCents / 100).toFixed(2),
+      options: product.options.join("\n"),
+      available: product.available,
+    });
+    setProductPhoto(null);
+    setCatalogError("");
+    if (productPhotoRef.current) productPhotoRef.current.value = "";
+    window.requestAnimationFrame(() => catalogFormRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+  }
+
+  function selectProductPhoto(event: ChangeEvent<HTMLInputElement>) {
+    const photo = event.target.files?.[0] ?? null;
+    if (photo && (!["image/jpeg", "image/png"].includes(photo.type) || photo.size > 5 * 1024 * 1024)) {
+      event.target.value = "";
+      setProductPhoto(null);
+      setCatalogError("Use uma imagem JPG ou PNG de até 5 MB.");
+      return;
+    }
+    setProductPhoto(photo);
+    setCatalogError("");
+  }
+
+  async function saveProduct(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (savingProduct) return;
+    const price = Number(productForm.price.replace(",", "."));
+    if (!productForm.name.trim() || !Number.isFinite(price) || price < 0) {
+      setCatalogError("Informe o nome e um preço válido.");
+      return;
+    }
+    if (!editingProductId && !productPhoto) {
+      setCatalogError("Adicione uma foto do produto.");
+      return;
+    }
+    if (!editingProductId && products.length >= 100) {
+      setCatalogError("Seu catálogo atingiu o limite de 100 produtos.");
+      return;
+    }
+
+    setSavingProduct(true);
+    setCatalogError("");
+    try {
+      const form = new FormData();
+      form.append("name", productForm.name.trim());
+      form.append("priceCents", String(Math.round(price * 100)));
+      form.append("sku", productForm.sku.trim());
+      form.append("description", productForm.description.trim());
+      form.append("options", JSON.stringify(productForm.options.split("\n").map((option) => option.trim()).filter(Boolean)));
+      form.append("available", String(productForm.available));
+      if (productPhoto) form.append("photo", productPhoto);
+
+      if (!editingProductId && !productCreateKeyRef.current) {
+        productCreateKeyRef.current = crypto.randomUUID();
+      }
+      const response = await fetch(editingProductId ? `/api/catalog/${encodeURIComponent(editingProductId)}` : "/api/catalog", {
+        method: editingProductId ? "PATCH" : "POST",
+        credentials: "include",
+        headers: editingProductId ? undefined : { "idempotency-key": productCreateKeyRef.current },
+        body: form,
+      });
+      if (!response.ok) throw new Error(await responseError(response));
+      const payload = (await response.json()) as { product: CatalogProduct };
+      setProducts((current) => editingProductId
+        ? current.map((product) => product.id === editingProductId ? payload.product : product)
+        : [...current, payload.product]);
+      resetProductForm();
+    } catch (error) {
+      setCatalogError(error instanceof Error ? error.message : "Não foi possível salvar o produto.");
+    } finally {
+      setSavingProduct(false);
+    }
+  }
+
+  async function deleteProduct(product: CatalogProduct) {
+    if (deletingProductId || !window.confirm(`Excluir ${product.name} do catálogo?`)) return;
+    setDeletingProductId(product.id);
+    setCatalogError("");
+    try {
+      const response = await fetch(`/api/catalog/${encodeURIComponent(product.id)}`, { method: "DELETE", credentials: "include" });
+      if (!response.ok) throw new Error(await responseError(response));
+      setProducts((current) => current.filter((item) => item.id !== product.id));
+      if (editingProductId === product.id) resetProductForm();
+    } catch (error) {
+      setCatalogError(error instanceof Error ? error.message : "Não foi possível excluir o produto.");
+    } finally {
+      setDeletingProductId("");
+    }
+  }
+
   async function connectWhatsapp() {
     setWhatsappState("connecting");
     setWhatsappError("");
     try {
-      const response = await fetch("/api/meta/connect/start", { method: "POST", credentials: "include" });
+      const response = await fetch("/api/whatsapp/connect/start", { method: "POST", credentials: "include" });
       if (!response.ok) throw new Error(await responseError(response));
-      const payload = (await response.json()) as { appId?: string; state?: string; loginOptions?: Record<string, unknown>; connected?: boolean };
-      if (payload.connected) {
+      const payload = (await response.json()) as {
+        method?: "qr" | "embedded_signup";
+        appId?: string;
+        state?: string;
+        loginOptions?: Record<string, unknown>;
+        connected?: boolean;
+        status?: string;
+        qr?: string | null;
+      };
+      if (payload.method !== "qr" && payload.method !== "embedded_signup") {
+        throw new Error("A conexão do WhatsApp não está disponível.");
+      }
+      setWhatsappMethod(payload.method);
+      if (payload.connected || payload.status === "connected") {
         setWhatsappState("connected");
         return;
       }
+      if (payload.method === "qr") {
+        setWhatsappQr(payload.qr ?? null);
+        setWhatsappState(payload.qr ? "qr" : "connecting");
+        return;
+      }
       if (!payload.appId || !/^\d{5,30}$/.test(payload.appId) || !payload.state || payload.state.length > 4_096 || !record(payload.loginOptions)) {
-        throw new Error("A conexão da Meta ainda não está configurada neste ambiente.");
+        throw new Error("A conexão do WhatsApp ainda não está configurada.");
       }
       const sdk = await loadMetaSdk(payload.appId);
       const signup = await runEmbeddedSignup(sdk, payload.loginOptions);
-      const completeResponse = await fetch("/api/meta/connect/complete", {
+      const completeResponse = await fetch("/api/whatsapp/connect/complete", {
         method: "POST",
         headers: { "content-type": "application/json" },
         credentials: "include",
@@ -474,7 +698,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
       });
       if (!completeResponse.ok) throw new Error(await responseError(completeResponse));
       const completed = (await completeResponse.json()) as { connected?: boolean };
-      if (!completed.connected) throw new Error("A Meta não confirmou a conexão do WhatsApp.");
+      if (!completed.connected) throw new Error("O WhatsApp não confirmou a conexão.");
       setWhatsappState("connected");
     } catch (error) {
       setWhatsappState("error");
@@ -487,9 +711,11 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
     setWhatsappState("connecting");
     setWhatsappError("");
     try {
-      const response = await fetch("/api/meta/connect/disconnect", { method: "POST", credentials: "include" });
+      const response = await fetch("/api/whatsapp/connect/disconnect", { method: "POST", credentials: "include" });
       if (!response.ok) throw new Error(await responseError(response));
       setWhatsappState("idle");
+      setWhatsappMethod(null);
+      setWhatsappQr(null);
     } catch (error) {
       setWhatsappState("error");
       setWhatsappError(error instanceof Error ? error.message : "Não foi possível desconectar o WhatsApp.");
@@ -893,7 +1119,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
             </button> : null}
           </nav>
           <div className="sidebar-later">
-            <span className="eyebrow">WhatsApp oficial</span>
+            <span className="eyebrow">WhatsApp</span>
             <strong>{whatsappState === "connected" ? "Conectado" : "Conexão pendente"}</strong>
             <p>{whatsappState === "connected" ? "Seu agente já pode receber conversas." : "Conecte um número elegível para iniciar o teste."}</p>
             <button className="text-button" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Configurar →</button>
@@ -928,7 +1154,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                   <article><span>Workspaces</span><strong>{adminOverview.totals.workspaces.toLocaleString("pt-BR")}</strong><small>{adminOverview.totals.activeWorkspaces.toLocaleString("pt-BR")} ativos</small></article>
                   <article><span>WhatsApps conectados</span><strong>{adminOverview.totals.connectedWhatsapps.toLocaleString("pt-BR")}</strong></article>
                   <article><span>Respostas no mês</span><strong>{adminOverview.totals.responses.toLocaleString("pt-BR")}</strong></article>
-                  <article><span>Mensagens Meta</span><strong>{adminOverview.totals.metaMessages.toLocaleString("pt-BR")}</strong></article>
+                  <article><span>Mensagens WhatsApp</span><strong>{adminOverview.totals.metaMessages.toLocaleString("pt-BR")}</strong></article>
                   <article><span>Custo OpenAI</span><strong>{costLabel(adminOverview.totals.costMicrosUsd)}</strong></article>
                 </section>
                 <section className="admin-workspaces-card">
@@ -943,7 +1169,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                         <td data-label="Plano"><span>{planNames[workspace.planCode] ?? workspace.planCode}</span></td>
                         <td data-label="Status"><span className={`admin-status admin-status-${workspace.status}`}>{workspaceStatusNames[workspace.status] ?? workspace.status}</span></td>
                         <td data-label="WhatsApp"><span>{workspace.whatsappStatus === "connected" ? "Conectado" : workspace.whatsappStatus === "pending" ? "Pendente" : "Não conectado"}</span></td>
-                        <td data-label="Uso mensal"><span><strong>{workspace.responses.toLocaleString("pt-BR")} respostas</strong><small>{workspace.metaMessages.toLocaleString("pt-BR")} mensagens Meta</small></span></td>
+                        <td data-label="Uso mensal"><span><strong>{workspace.responses.toLocaleString("pt-BR")} respostas</strong><small>{workspace.metaMessages.toLocaleString("pt-BR")} mensagens WhatsApp</small></span></td>
                         <td data-label="Custo"><span>{costLabel(workspace.costMicrosUsd)}</span></td>
                       </tr>)}</tbody>
                     </table>
@@ -968,7 +1194,18 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                   <div className="conversation-thread">
                     <header><div><span className="avatar">{(selectedConversation.contactName || "Contato").slice(0, 2).toUpperCase()}</span><span><strong>{selectedConversation.contactName || "Contato do WhatsApp"}</strong><small>{selectedConversation.optedOutAt ? "Contato solicitou opt-out" : selectedConversation.mode === "human" ? "Atendimento humano" : selectedConversation.mode === "closed" ? "Conversa encerrada" : `Atendido por ${draft.name || "Umi"}`}</small></span></div><div className="thread-actions">{selectedConversation.optedOutAt ? null : selectedConversation.mode === "human" ? <button type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "resume")}>Devolver à Umi</button> : <button type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "handoff")}>Assumir</button>}<button type="button" disabled={selectedConversation.mode === "closed" || conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "close")}>Encerrar</button></div></header>
                     {threadError ? <p className="inline-error" role="alert">{threadError}</p> : null}
-                    <div className="thread-messages">{threadLoading ? <p>Carregando mensagens…</p> : conversationMessages.length ? conversationMessages.map((message) => <div className={`thread-message thread-message-${message.direction}`} key={message.id}><p>{message.body || "Conteúdo expirado"}</p><small>{message.status === "send_unknown" ? "Envio em confirmação" : message.status}</small></div>) : <p>Nenhuma mensagem disponível.</p>}</div>
+                    <div className="thread-messages">{threadLoading ? <p>Carregando mensagens…</p> : conversationMessages.length ? conversationMessages.map((message) => (
+                      <div className={`thread-message thread-message-${message.direction}`} key={message.id}>
+                        {message.type === "image" ? <>
+                          {message.mediaUrl ? <Image unoptimized src={message.mediaUrl} width={480} height={480} alt="Imagem enviada na conversa" style={{ width: "100%", height: "auto", borderRadius: 10 }} /> : <p>Imagem indisponível</p>}
+                          {message.body ? <p>{message.body}</p> : null}
+                        </> : message.type === "audio" ? <>
+                          {message.mediaUrl ? <audio controls preload="metadata" src={message.mediaUrl} aria-label="Mensagem de áudio" style={{ width: "100%" }}>Seu navegador não consegue reproduzir este áudio.</audio> : <p>Áudio indisponível</p>}
+                          {message.body ? <p>{message.body}</p> : null}
+                        </> : <p>{message.body || "Conteúdo expirado"}</p>}
+                        <small>{message.status === "send_unknown" ? "Envio em confirmação" : message.status}</small>
+                      </div>
+                    )) : <p>Nenhuma mensagem disponível.</p>}</div>
                     {selectedConversation.mode === "human" && !selectedConversation.optedOutAt ? <form className="human-reply" onSubmit={sendHumanReply}><label className="sr-only" htmlFor="human-message">Responder como pessoa</label><input id="human-message" value={humanReply} maxLength={4096} onChange={(event) => { humanReplyKey.current = null; setHumanReply(event.target.value); }} placeholder="Responder como pessoa…" /><button type="submit" disabled={!humanReply.trim() || sendingReply}>{sendingReply ? "Enviando…" : "Enviar"}</button></form> : <div className="thread-mode-note">{selectedConversation.optedOutAt ? "Novas mensagens estão bloqueadas porque o contato pediu opt-out." : selectedConversation.mode === "closed" ? "Reabra assumindo a conversa para responder." : "Assuma a conversa para responder como pessoa."}</div>}
                   </div>
                 ) : (
@@ -976,7 +1213,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                     {threadError ? <p className="inline-error" role="alert">{threadError}</p> : null}
                     {inboxLoading && <p>Carregando conversas…</p>}
                     {!inboxLoading && inboxError && <div className="empty-state"><span aria-hidden="true">!</span><h2>Inbox indisponível</h2><p>{inboxError}</p></div>}
-                    {!inboxLoading && !inboxError && !conversations.length && <div className="empty-state"><span aria-hidden="true">▣</span><h2>Nenhuma conversa ainda</h2><p>As conversas aparecem aqui depois que o WhatsApp oficial estiver conectado.</p><button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Conectar WhatsApp</button></div>}
+                    {!inboxLoading && !inboxError && !conversations.length && <div className="empty-state"><span aria-hidden="true">▣</span><h2>Nenhuma conversa ainda</h2><p>As conversas aparecem aqui depois que o WhatsApp estiver conectado.</p><button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Conectar WhatsApp</button></div>}
                     {!inboxLoading && !inboxError && conversations.map((conversation) => (
                       <article className="conversation-row" key={conversation.id}>
                         <span className="avatar">{(conversation.contactName || "Contato").slice(0, 2).toUpperCase()}</span>
@@ -991,12 +1228,12 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
           ) : view === "settings" ? (
             <>
               <header className="dashboard-header">
-                <div><span className="eyebrow">Ajustes</span><h1>{isSuper ? "Conexão e acesso" : "Conexão e plano"}</h1><p>{isSuper ? "Gerencie as integrações e acesse a visão operacional da Umi." : "Conecte o canal oficial e escolha a franquia adequada ao seu atendimento."}</p></div><button className="button button-secondary" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair da conta"}</button>
+                <div><span className="eyebrow">Ajustes</span><h1>{isSuper ? "Conexão e acesso" : "Conexão e plano"}</h1><p>{isSuper ? "Gerencie as integrações e acesse a visão operacional da Umi." : "Conecte seu WhatsApp e escolha a franquia adequada ao atendimento."}</p></div><button className="button button-secondary" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair da conta"}</button>
               </header>
               {logoutError ? <p className="inline-error" role="alert">{logoutError}</p> : null}
               <div className="settings-grid">
                 <section className="settings-card">
-                  <span className="eyebrow">WhatsApp</span><h2>{whatsappReady ? "Número conectado" : "Conexão pendente"}</h2><p>{whatsappReady ? "Acompanhe novas mensagens pela inbox." : "Use o fluxo seguro da Meta para escolher uma conta e um número elegíveis."}</p><button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>{whatsappReady ? "Ver configuração" : "Conectar WhatsApp"}</button>{whatsappReady ? <button className="button button-secondary" type="button" onClick={() => void disconnectWhatsapp()}>Desconectar</button> : null}{whatsappError ? <p className="inline-error" role="alert">{whatsappError}</p> : null}
+                  <span className="eyebrow">WhatsApp</span><h2>{whatsappReady ? "Número conectado" : "Conexão pendente"}</h2><p>{whatsappReady ? "Acompanhe novas mensagens pela inbox." : "Conecte o número usado no atendimento da sua empresa."}</p><button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>{whatsappReady ? "Ver configuração" : "Conectar WhatsApp"}</button>{whatsappReady ? <button className="button button-secondary" type="button" onClick={() => void disconnectWhatsapp()}>Desconectar</button> : null}{whatsappError ? <p className="inline-error" role="alert">{whatsappError}</p> : null}
                 </section>
                 {isSuper ? <section className="settings-card super-access-card">
                   <span className="eyebrow">Acesso super</span><h2>Features liberadas</h2><p>Sem franquia comercial de respostas ou conhecimento. Limites técnicos, segurança e custos reais continuam sendo registrados.</p>
@@ -1005,11 +1242,11 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                   <span className="eyebrow">Assinatura Umi</span><h2>Escolha seu plano</h2><p>Plano atual: <strong>{currentPlan === "trial" ? "Teste grátis" : currentPlan === "essential" ? "Essencial" : currentPlan === "pro" ? "Pro" : "Escala"}</strong>. O checkout é hospedado pelo Asaas; a Umi não recebe dados do seu cartão.</p>
                   <div className="billing-period" aria-label="Período de cobrança"><button className={billingPeriod === "monthly" ? "active" : ""} type="button" onClick={() => setBillingPeriod("monthly")}>Mensal</button><button className={billingPeriod === "annual" ? "active" : ""} type="button" onClick={() => setBillingPeriod("annual")}>Anual · 2 meses grátis</button></div>
                   <div className="billing-options">
-                    {([['essential', 'Essencial', 'R$ 149', 'R$ 1.490', '600 respostas'], ['pro', 'Pro', 'R$ 299', 'R$ 2.990', '1.500 respostas'], ['scale', 'Escala', 'R$ 599', 'R$ 5.990', '3.000 respostas']] as const).map(([code, name, monthly, annual, quota]) => <button type="button" key={code} disabled={Boolean(checkoutLoading)} onClick={() => void startCheckout(code)}><span><strong>{name}</strong><small>{quota}/mês</small></span><em>{checkoutLoading === code ? "Abrindo…" : billingPeriod === "annual" ? `${annual}/ano` : `${monthly}/mês`}</em></button>)}
+                    {([['essential', 'Essencial', 'R$ 196,68', 'R$ 1.966,80', '600 respostas'], ['pro', 'Pro', 'R$ 394,68', 'R$ 3.946,80', '1.500 respostas'], ['scale', 'Escala', 'R$ 790,68', 'R$ 7.906,80', '3.000 respostas']] as const).map(([code, name, monthly, annual, quota]) => <button type="button" key={code} disabled={Boolean(checkoutLoading)} onClick={() => void startCheckout(code)}><span><strong>{name}</strong><small>{quota}/mês</small></span><em>{checkoutLoading === code ? "Abrindo…" : billingPeriod === "annual" ? `${annual}/ano` : `${monthly}/mês`}</em></button>)}
                   </div>
                   {checkoutError ? <p className="inline-error" role="alert">{checkoutError}</p> : null}
                   {billingMessage ? <p className="success-message" role="status">{billingMessage}</p> : null}
-                  <small className="settings-disclaimer">{billingPeriod === "annual" ? "Plano anual antecipado por Pix ou cartão. " : "Plano mensal por cartão. "}A confirmação ocorre somente após o webhook do Asaas. Tarifas da Meta são separadas.</small>
+                  <small className="settings-disclaimer">{billingPeriod === "annual" ? "Plano anual antecipado por Pix ou cartão. " : "Plano mensal por cartão. "}A confirmação ocorre somente após o webhook do Asaas.</small>
                   {currentPlan !== "trial" ? <button className="text-button cancel-plan" type="button" disabled={cancelingBilling} onClick={() => void cancelBilling()}>{cancelingBilling ? "Cancelando…" : "Cancelar assinatura"}</button> : null}
                 </section>}
                 <section className="settings-card settings-data">
@@ -1060,7 +1297,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
               <p className="agent-purpose">{draft.objective}</p>
               <div className="agent-facts">
                 <div><span>Tom de voz</span><strong>{draft.tone}</strong></div>
-                <div><span>Conhecimento</span><strong>{sources.length} fontes conectadas</strong></div>
+                <div><span>Conhecimento</span><strong>{sources.length} fontes · {products.length} produtos</strong></div>
                 <div><span>Qualificação</span><strong>{qualificationQuestions.filter(Boolean).length} perguntas</strong></div>
               </div>
               <div className="agent-actions">
@@ -1069,6 +1306,9 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                 </button>
                 <button className="button button-secondary" type="button" onClick={() => { setStep(0); setView("wizard"); }}>
                   Editar agente
+                </button>
+                <button className="button button-secondary" type="button" onClick={() => { setStep(1); setView("wizard"); }}>
+                  Gerenciar catálogo
                 </button>
               </div>
             </article>
@@ -1079,7 +1319,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
               <div className="readiness-track"><span style={{ width: `${readiness}%` }} /></div>
               <ul>
                 <li className={identityReady ? "" : "muted-item"}><span className="check">{identityReady ? "✓" : "○"}</span> Negócio definido</li>
-                <li className={knowledgeReady ? "" : "muted-item"}><span className="check">{knowledgeReady ? "✓" : "○"}</span> Base conectada</li>
+                <li className={knowledgeReady ? "" : "muted-item"}><span className="check">{knowledgeReady ? "✓" : "○"}</span> Base ou catálogo conectado</li>
                 <li className={behaviorReady ? "" : "muted-item"}><span className="check">{behaviorReady ? "✓" : "○"}</span> Qualificação configurada</li>
                 <li className={testReady ? "" : "muted-item"}><span className="check">{testReady ? "✓" : "○"}</span> Teste concluído</li>
                 <li className={whatsappReady ? "" : "muted-item"}><span className="check">{whatsappReady ? "✓" : "○"}</span> WhatsApp conectado</li>
@@ -1107,7 +1347,8 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
               <button className="text-button" type="button" onClick={() => { setStep(2); setView("wizard"); }}>Ver configuração →</button>
             </div>
             <div className="activity-list">
-              <div><span className="activity-icon">⌕</span><span><strong>Busca na base</strong><small>Responde usando somente fontes aprovadas</small></span><em>{knowledgeReady ? "Configurado" : "Pendente"}</em></div>
+              <div><span className="activity-icon">⌕</span><span><strong>Busca na base</strong><small>Responde usando somente fontes aprovadas</small></span><em>{sources.length ? "Configurado" : "Pendente"}</em></div>
+              <div><span className="activity-icon">▧</span><span><strong>Catálogo com foto</strong><small>{products.length ? `${products.length} produtos com preço e disponibilidade` : "Mostre produtos reais pelo WhatsApp"}</small></span><em>{products.length ? "Configurado" : "Pendente"}</em></div>
               <div><span className="activity-icon">?</span><span><strong>Qualificação natural</strong><small>Coleta até três informações antes do handoff</small></span><em>{behaviorReady ? "Configurado" : "Pendente"}</em></div>
               <div><span className="activity-icon">↗</span><span><strong>Transferência humana</strong><small>Reconhece limites e chama sua equipe</small></span><em>{enabledTools.includes("transferir_humano") ? "Configurado" : "Pendente"}</em></div>
             </div>
@@ -1142,14 +1383,14 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
               <li key={label} className={index === step ? "current" : index < step ? "done" : ""}>
                 <button type="button" onClick={() => setStep(index)} aria-current={index === step ? "step" : undefined}>
                   <span>{index < step ? "✓" : index + 1}</span>
-                  <div><strong>{label}</strong><small>{index === 0 ? "Quem é o agente" : index === 1 ? "O que ele sabe" : index === 2 ? "Como qualifica e transfere" : index === 3 ? "Converse antes de publicar" : "Conexão oficial da Meta"}</small></div>
+                  <div><strong>{label}</strong><small>{index === 0 ? "Quem é o agente" : index === 1 ? "O que ele sabe e vende" : index === 2 ? "Como qualifica e transfere" : index === 3 ? "Converse antes de publicar" : "Conecte o número de atendimento"}</small></div>
                 </button>
               </li>
             ))}
           </ol>
           <div className="wizard-aside-note">
             <span aria-hidden="true">✦</span>
-            <p><strong>Você está no controle.</strong> O agente só usa as fontes e ações que você aprovar.</p>
+            <p><strong>Você está no controle.</strong> O agente só usa as fontes, produtos e ações que você aprovar.</p>
           </div>
         </aside>
 
@@ -1181,8 +1422,8 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
             {step === 1 && (
               <section aria-labelledby="knowledge-title">
                 <span className="eyebrow">02 · Conhecimento</span>
-                <h2 id="knowledge-title">Mostre o que seu agente precisa saber.</h2>
-                <p className="section-lead">Adicione documentos ou uma nota. A OpenAI indexa o conteúdo e cada resposta pode citar a fonte usada.</p>
+                <h2 id="knowledge-title">Mostre o que seu agente sabe e vende.</h2>
+                <p className="section-lead">Adicione documentos, uma nota ou produtos. Fontes explicam seu negócio; o catálogo confirma foto, preço e disponibilidade.</p>
                 <label className="upload-zone">
                   <input type="file" multiple accept=".pdf,.docx,.txt,.md" onChange={addFiles} disabled={uploading} />
                   <span className="upload-icon" aria-hidden="true">↑</span>
@@ -1197,6 +1438,51 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                     <div key={source.id}><span className="file-mark">{source.name.includes(".") ? source.name.split(".").pop()?.toUpperCase() : "TXT"}</span><span><strong>{source.name}</strong><small className={`source-status source-status-${source.status}`}>{source.status === "ready" ? "Pronta para consulta" : source.status === "indexing" ? "OpenAI está indexando" : source.status === "error" ? "Falha ao indexar · tente novamente no teste" : "Será indexada no primeiro teste"}</small></span><button type="button" aria-label={`Remover ${source.name}`} disabled={uploading} onClick={() => void removeSource(source)}>×</button></div>
                   ))}
                 </div>
+                <div className="or-divider"><span>ou monte seu catálogo</span></div>
+                <section className="settings-card" aria-labelledby="catalog-title">
+                  <div className="section-heading-row">
+                    <div><span className="eyebrow">Catálogo multimodal</span><h2 id="catalog-title">Produtos com foto e preço</h2></div>
+                    <span className="status-pill">{products.length} de 100</span>
+                  </div>
+                  <p>O agente usa os dados confirmados daqui para mostrar até três produtos pelo WhatsApp.</p>
+                  <form ref={catalogFormRef} onSubmit={saveProduct}>
+                    <div className="form-grid">
+                      <label className="field"><span>Nome do produto</span><input required maxLength={120} value={productForm.name} onChange={(event) => setProductForm((current) => ({ ...current, name: event.target.value }))} placeholder="Ex.: Vestido midi azul" /></label>
+                      <label className="field"><span>Preço</span><input required type="number" inputMode="decimal" min="0" step="0.01" value={productForm.price} onChange={(event) => setProductForm((current) => ({ ...current, price: event.target.value }))} placeholder="199,90" /></label>
+                      <label className="field"><span>SKU <small>opcional</small></span><input maxLength={80} value={productForm.sku} onChange={(event) => setProductForm((current) => ({ ...current, sku: event.target.value }))} placeholder="VES-AZ-M" /></label>
+                      <label className="field field-full"><span>Descrição <small>opcional</small></span><textarea rows={3} maxLength={1000} value={productForm.description} onChange={(event) => setProductForm((current) => ({ ...current, description: event.target.value }))} placeholder="Tecido, caimento e outros detalhes confirmados." /></label>
+                      <label className="field field-full"><span>Opções <small>opcional · uma por linha</small></span><textarea rows={3} value={productForm.options} onChange={(event) => setProductForm((current) => ({ ...current, options: event.target.value }))} placeholder={"Azul · P\nAzul · M\nPreto · G"} /></label>
+                    </div>
+                    <label className="upload-zone" style={{ marginTop: 17 }}>
+                      <input ref={productPhotoRef} type="file" accept="image/jpeg,image/png" required={!editingProductId} onChange={selectProductPhoto} disabled={savingProduct} />
+                      <span className="upload-icon" aria-hidden="true">▧</span>
+                      <strong>{productPhoto ? productPhoto.name : editingProductId ? "Clique para substituir a foto" : "Adicione a foto do produto"}</strong>
+                      <small>JPG ou PNG · até 5 MB · uma foto por produto</small>
+                    </label>
+                    <label className="tool-option" style={{ marginTop: 17 }}>
+                      <span className="tool-icon" aria-hidden="true">✓</span>
+                      <span><strong>Disponível para venda</strong><small>Desmarque para parar de recomendar; o agente ainda pode informar preço e indisponibilidade quando perguntarem pelo item.</small></span>
+                      <input type="checkbox" checked={productForm.available} onChange={(event) => setProductForm((current) => ({ ...current, available: event.target.checked }))} />
+                    </label>
+                    <div className="agent-actions">
+                      <button className="button button-primary" type="submit" disabled={savingProduct || catalogLoading || (!editingProductId && products.length >= 100)}>{savingProduct ? "Salvando…" : editingProductId ? "Salvar alterações" : "Adicionar produto"}</button>
+                      {editingProductId ? <button className="button button-secondary" type="button" disabled={savingProduct} onClick={resetProductForm}>Cancelar edição</button> : null}
+                      {editingProductId ? <button className="text-button" type="button" disabled={savingProduct || Boolean(deletingProductId)} onClick={() => { const product = products.find((item) => item.id === editingProductId); if (product) void deleteProduct(product); }}>{deletingProductId === editingProductId ? "Excluindo…" : "Excluir produto"}</button> : null}
+                    </div>
+                  </form>
+                  {catalogError ? <p className="inline-error" role="alert">{catalogError}</p> : null}
+                  <div className="source-list" aria-live="polite">
+                    {catalogLoading ? <p>Carregando catálogo…</p> : null}
+                    {!catalogLoading && !products.length ? <p>Nenhum produto cadastrado. A foto, o nome e o preço são suficientes para começar.</p> : null}
+                    {products.map((product) => (
+                      <div key={product.id}>
+                        {product.imageUrl ? <Image className="file-mark" unoptimized src={product.imageUrl} width={36} height={36} alt="" /> : <span className="file-mark">IMG</span>}
+                        <span><strong>{product.name} · {brl.format(product.priceCents / 100)}</strong><small>{product.available ? "Disponível" : "Indisponível"}{product.sku ? ` · SKU ${product.sku}` : ""}</small></span>
+                        <button type="button" aria-label={`Editar ${product.name}`} disabled={savingProduct || Boolean(deletingProductId)} onClick={() => editProduct(product)}>✎</button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
               </section>
             )}
 
@@ -1233,7 +1519,8 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
                 <div className="test-copy">
                   <span className="eyebrow">04 · Teste</span>
                   <h2 id="test-title">Converse com {draft.name || "seu agente"}.</h2>
-                  <p className="section-lead">Teste dúvidas reais, a qualificação e o pedido de atendimento humano antes de conectar.</p>
+                  <p className="section-lead">Teste por texto dúvidas reais, a qualificação e o pedido de atendimento humano antes de conectar.</p>
+                  <div className="safety-note"><span aria-hidden="true">◉</span><p><strong>Imagem e áudio usam o WhatsApp real.</strong> Depois da conexão, o agente entende textos, fotos, mensagens de voz e áudios compatíveis, e também pode responder com foto ou áudio. Este simulador não envia arquivos.</p></div>
                   <div className="test-prompts">
                     <span>Experimente:</span>
                     {["Vocês atendem no Centro?", "Preciso de um orçamento", "Quero falar com uma pessoa"].map((prompt) => <button type="button" key={prompt} onClick={() => setTestInput(prompt)}>{prompt}</button>)}
@@ -1272,17 +1559,18 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
             {step === 4 && (
               <section aria-labelledby="whatsapp-title">
                 <span className="eyebrow">05 · WhatsApp</span>
-                <h2 id="whatsapp-title">Conecte seu WhatsApp oficial.</h2>
-                <p className="section-lead">A Meta abre uma janela segura para você escolher uma conta e um número elegíveis. A Umi não pede sua senha do WhatsApp.</p>
+                <h2 id="whatsapp-title">Conecte seu WhatsApp.</h2>
+                <p className="section-lead">Siga as instruções exibidas para vincular o número de atendimento. A Umi não pede sua senha do WhatsApp.</p>
                 <div className="whatsapp-connect-card">
                   <span className="whatsapp-mark" aria-hidden="true">W</span>
-                  <div><strong>WhatsApp Cloud API</strong><p>{whatsappState === "connected" ? "Número conectado com sucesso." : "O teste de 14 dias ou 100 respostas começa apenas após a conexão."}</p></div>
-                  <button className="button button-primary" type="button" disabled={whatsappState === "connecting" || whatsappState === "connected"} onClick={() => void connectWhatsapp()}>{whatsappState === "connecting" ? "Abrindo Meta…" : whatsappState === "connected" ? "Conectado" : "Conectar com a Meta"}</button>
+                  <div><strong>WhatsApp</strong><p aria-live="polite">{whatsappState === "connected" ? "Número conectado com sucesso." : whatsappState === "reconnecting" ? "Restabelecendo a conexão…" : whatsappQr ? "Leia o código abaixo pelo WhatsApp do número que será conectado." : "O teste de 14 dias ou 100 respostas começa apenas após a conexão."}</p></div>
+                  <button className="button button-primary" type="button" disabled={whatsappState === "connecting" || whatsappState === "connected"} onClick={() => void connectWhatsapp()}>{whatsappState === "connecting" ? "Preparando…" : whatsappState === "connected" ? "Conectado" : whatsappQr ? "Gerar novo código" : "Conectar WhatsApp"}</button>
                 </div>
+                {whatsappMethod === "qr" && whatsappQr ? <div className="whatsapp-qr" aria-labelledby="whatsapp-qr-title"><h3 id="whatsapp-qr-title">Leia o código no WhatsApp</h3>{/* A data URL efêmera não pode passar pelo otimizador de imagens. */}<img src={whatsappQr} alt="Código QR para conectar o WhatsApp" width="320" height="320" /* eslint-disable-line @next/next/no-img-element */ /><ol><li>Abra o WhatsApp no celular.</li><li>Acesse Aparelhos conectados.</li><li>Toque em Conectar um aparelho e leia o código.</li></ol><p aria-live="polite">Aguardando a confirmação da conexão.</p></div> : null}
                 {whatsappError && <p className="inline-error" role="alert">{whatsappError}</p>}
                 <div className="connection-notes">
                   <h3>Antes de conectar</h3>
-                  <ul><li>Use um número brasileiro (+55) elegível para a API oficial.</li><li>A disponibilidade de Coexistence depende da elegibilidade informada pela Meta.</li><li>Fora da janela de atendimento de 24 horas, mensagens livres são bloqueadas.</li><li>Você pode assumir qualquer conversa pela inbox.</li></ul>
+                  <ul><li>Use um número brasileiro (+55) dedicado ao atendimento.</li><li>Mantenha o celular conectado à internet durante a configuração.</li><li>Fora da janela de atendimento de 24 horas, mensagens livres são bloqueadas.</li><li>Você pode assumir qualquer conversa pela inbox.</li></ul>
                 </div>
               </section>
             )}
@@ -1290,9 +1578,9 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
 
           {agentError ? <p className="wizard-save-error" role="alert">{agentError}</p> : null}
           <footer className="wizard-footer">
-            <button className="button button-secondary" type="button" disabled={savingAgent} onClick={() => step === 0 ? void saveAndExit() : setStep((current) => current - 1)}>{step === 0 ? "Salvar e sair" : "Voltar"}</button>
+            <button className="button button-secondary" type="button" disabled={savingAgent || savingProduct} onClick={() => step === 0 ? void saveAndExit() : setStep((current) => current - 1)}>{step === 0 ? "Salvar e sair" : "Voltar"}</button>
             {step < steps.length - 1 ? (
-              <button className="button button-primary" type="button" disabled={!canContinue || savingAgent || uploading} onClick={() => void continueWizard()}>{savingAgent ? "Salvando…" : "Continuar"} <span aria-hidden="true">→</span></button>
+              <button className="button button-primary" type="button" disabled={!canContinue || savingAgent || savingProduct || uploading} onClick={() => void continueWizard()}>{savingAgent || savingProduct ? "Salvando…" : "Continuar"} <span aria-hidden="true">→</span></button>
             ) : (
               <button className="button button-primary" type="button" disabled={savingAgent} onClick={() => void finishAgent()}>{savingAgent ? "Salvando…" : "Salvar e ir ao painel"} <span aria-hidden="true">✓</span></button>
             )}
@@ -1306,17 +1594,17 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
     <main className="landing">
       <nav className="topnav" aria-label="Navegação principal">
         <Link className="brand-button" href="/" aria-label="Umi, página inicial"><Brand /></Link>
-        <div className="nav-links"><a href="#como-funciona">Como funciona</a><Link href="/para/servicos">Para serviços</Link><Link href="/precos">Preços</Link></div>
+        <div className="nav-links"><a href="#como-funciona">Como funciona</a><Link href="/catalogo-whatsapp">Catálogo</Link><Link href="/para/servicos">Para serviços</Link><Link href="/precos">Preços</Link></div>
         <div className="nav-actions"><Link className="button button-ghost" href="/login">Entrar</Link><Link className="button button-primary" href="/login">Criar meu agente</Link></div>
       </nav>
 
       <section className="hero">
         <div className="hero-copy">
-          <span className="announcement"><StatusDot tone="coral" /> Agente de IA para WhatsApp oficial</span>
+          <span className="announcement"><StatusDot tone="coral" /> Agente de IA para WhatsApp</span>
           <h1>Seu WhatsApp responde clientes, qualifica oportunidades e <em>chama você na hora certa.</em></h1>
-          <p>Ensine a Umi com as informações da sua empresa, conecte o WhatsApp oficial e acompanhe tudo pelo celular. Sem código e sem fluxos complicados.</p>
+          <p>Ensine a Umi com as informações da sua empresa, conecte o WhatsApp e acompanhe tudo pelo celular. Sem código e sem fluxos complicados.</p>
           <div className="hero-actions"><Link className="button button-primary button-large" href="/login">Criar meu agente grátis <span aria-hidden="true">→</span></Link><a className="button button-play" href="#como-funciona"><span aria-hidden="true">▶</span> Ver como funciona</a></div>
-          <div className="trust-line" aria-label="Tecnologias e controle"><span>API oficial da Meta</span><span>IA da OpenAI</span><span>Você assume quando quiser</span></div>
+          <div className="trust-line" aria-label="Tecnologias e controle"><span>Conexão guiada</span><span>IA da OpenAI</span><span>Você assume quando quiser</span></div>
         </div>
 
         <div className="hero-product" aria-label="Prévia do Umi">
@@ -1340,16 +1628,16 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
         </div>
       </section>
 
-      <section className="audience-strip" id="para-quem"><span>Feito para pequenas empresas de serviços</span><div><strong>Estética não médica</strong><strong>Educação</strong><strong>Imobiliárias</strong><strong>Manutenção</strong></div></section>
+      <section className="audience-strip" id="para-quem"><span>Feito para pequenas empresas de serviços e comércio</span><div><strong>Moda e varejo</strong><strong>Estética não médica</strong><strong>Educação</strong><strong>Imobiliárias</strong><strong>Manutenção</strong></div></section>
 
       <section className="how-section" id="como-funciona">
         <div className="section-kicker">Do zero ao primeiro atendimento</div>
-        <div className="section-title-row"><h2>Coloque seu conhecimento<br /><em>para conversar.</em></h2><p>Você ensina a Umi, testa as respostas e conecta um número elegível pela API oficial da Meta.</p></div>
+        <div className="section-title-row"><h2>Coloque seu conhecimento<br /><em>para conversar.</em></h2><p>Você ensina a Umi, testa as respostas e conecta o número usado no atendimento.</p></div>
         <div className="steps-grid">
           <article><span>01</span><div className="step-visual identity-visual"><i>L</i><b>Lia</b><small>Acolhedora e objetiva</small></div><h3>Conte sobre seu negócio</h3><p>Defina objetivo, tom e limites em perguntas simples.</p></article>
           <article><span>02</span><div className="step-visual files-visual"><i>PDF</i><i>DOCX</i><i>TXT</i></div><h3>Envie seus materiais</h3><p>Documentos e notas viram respostas apoiadas em fontes.</p></article>
           <article><span>03</span><div className="step-visual action-visual"><i>?</i><b>qualificar lead</b><em>✓</em></div><h3>Defina a qualificação</h3><p>Escolha até três perguntas e quando chamar sua equipe.</p></article>
-          <article><span>04</span><div className="step-visual chat-visual"><i>Preciso de ajuda</i><b>Em qual bairro?</b></div><h3>Teste e conecte</h3><p>Ajuste a conversa e conecte o WhatsApp oficial.</p></article>
+          <article><span>04</span><div className="step-visual chat-visual"><i>Preciso de ajuda</i><b>Em qual bairro?</b></div><h3>Teste e conecte</h3><p>Ajuste a conversa e conecte o WhatsApp.</p></article>
         </div>
       </section>
 
@@ -1359,36 +1647,37 @@ export function UmiExperience({ initialView = "landing", initialStep = 0 }: Home
           <article><span>01</span><div><h3>Responde com o que sua empresa sabe</h3><p>A Umi consulta seus materiais antes de responder.</p></div><em>FONTES</em></article>
           <article><span>02</span><div><h3>Qualifica sem virar formulário</h3><p>Faz até três perguntas importantes de forma natural.</p></div><em>LEADS</em></article>
           <article><span>03</span><div><h3>Chama uma pessoa na hora certa</h3><p>O cliente digita HUMANO ou o agente reconhece dúvidas e limites.</p></div><em>HANDOFF</em></article>
+          <article><span>04</span><div><h3>Entende imagens e voz</h3><p>Busca no catálogo e responde com fotos reais, preços confirmados ou áudio.</p></div><em>MULTIMODAL</em></article>
         </div>
       </section>
 
       <section className="whatsapp-later">
-        <span className="soon-tag">Integração oficial</span><h2>WhatsApp Cloud API,<br /><em>sem atalhos não oficiais.</em></h2><p>A conexão é feita pela Meta com uma conta e um número elegíveis. A disponibilidade de Coexistence depende da elegibilidade da conta.</p><Link className="text-link" href="/whatsapp-api-oficial">Entenda a conexão oficial →</Link>
+        <span className="soon-tag">Conexão guiada</span><h2>Seu atendimento no WhatsApp,<br /><em>integrado à Umi.</em></h2><p>Conecte um número brasileiro, receba mensagens na inbox e deixe o agente responder dentro das regras do atendimento.</p><Link className="text-link" href="/whatsapp">Entenda a conexão →</Link>
       </section>
 
       <section className="pricing-section" id="precos">
         <div className="section-kicker">Planos simples e previsíveis</div><h2>Comece pequeno. Cresça quando precisar.</h2><p>Todos os planos incluem um agente, um número, inbox, qualificação e handoff humano.</p>
         <div className="pricing-grid">
-          <article><span className="plan-name">Essencial</span><h3><small>R$</small>149<em>/mês</em></h3><p>600 respostas de IA por mês</p><ul><li>10 arquivos · 25 MB</li><li>Suporte em até 2 dias úteis</li><li>R$ 1.490 no anual</li></ul><Link className="button button-secondary" href="/login">Começar grátis</Link></article>
-          <article className="plan-featured"><span className="plan-badge">Mais escolhido</span><span className="plan-name">Pro</span><h3><small>R$</small>299<em>/mês</em></h3><p>1.500 respostas de IA por mês</p><ul><li>50 arquivos · 100 MB</li><li>Revisão de lançamento</li><li>R$ 2.990 no anual</li></ul><Link className="button button-primary" href="/login">Começar grátis</Link></article>
-          <article><span className="plan-name">Escala</span><h3><small>R$</small>599<em>/mês</em></h3><p>3.000 respostas de IA por mês</p><ul><li>100 arquivos · 250 MB</li><li>Suporte prioritário</li><li>R$ 5.990 no anual</li></ul><Link className="button button-secondary" href="/login">Começar grátis</Link></article>
+          <article><span className="plan-name">Essencial</span><h3><small>R$</small>196,68<em>/mês</em></h3><p>600 respostas de IA por mês</p><ul><li>10 arquivos · 25 MB</li><li>Suporte em até 2 dias úteis</li><li>R$ 1.966,80 no anual</li></ul><Link className="button button-secondary" href="/login">Começar grátis</Link></article>
+          <article className="plan-featured"><span className="plan-badge">Mais escolhido</span><span className="plan-name">Pro</span><h3><small>R$</small>394,68<em>/mês</em></h3><p>1.500 respostas de IA por mês</p><ul><li>50 arquivos · 100 MB</li><li>Revisão de lançamento</li><li>R$ 3.946,80 no anual</li></ul><Link className="button button-primary" href="/login">Começar grátis</Link></article>
+          <article><span className="plan-name">Escala</span><h3><small>R$</small>790,68<em>/mês</em></h3><p>3.000 respostas de IA por mês</p><ul><li>100 arquivos · 250 MB</li><li>Suporte prioritário</li><li>R$ 7.906,80 no anual</li></ul><Link className="button button-secondary" href="/login">Começar grátis</Link></article>
         </div>
-        <p className="pricing-note">Teste por 14 dias ou 100 respostas, sem cartão. Tarifas da Meta, quando aplicáveis, são cobradas separadamente. Sem cobrança automática por excedente.</p><Link className="text-link" href="/precos">Ver todos os detalhes dos planos →</Link>
+        <p className="pricing-note">Teste por 14 dias ou 100 respostas, sem cartão e sem cobrança automática por excedente.</p><Link className="text-link" href="/precos">Ver todos os detalhes dos planos →</Link>
       </section>
 
       <section className="faq-section" id="duvidas">
         <div><span className="section-kicker">Dúvidas frequentes</span><h2>Antes de conectar</h2></div>
         <div className="faq-list">
-          <details><summary>A Umi usa a API oficial do WhatsApp?</summary><p>Sim. A integração prevista é a WhatsApp Cloud API da Meta. Não usamos automações baseadas em QR code.</p></details>
-          <details><summary>Posso usar meu número atual?</summary><p>Depende da elegibilidade informada pela Meta. Quando Coexistence não estiver disponível, será necessário usar um número novo ou migrado.</p></details>
+          <details><summary>Como conecto o WhatsApp?</summary><p>O painel mostra o método disponível e guia a conexão do número sem exigir código.</p></details>
+          <details><summary>Posso usar meu número atual?</summary><p>Sim, desde que seja um número brasileiro sob controle da empresa e compatível com o método de conexão apresentado.</p></details>
           <details><summary>Uma pessoa pode assumir a conversa?</summary><p>Sim. O cliente pode digitar HUMANO e sua equipe também pode pausar ou retomar o agente pela inbox.</p></details>
           <details><summary>Quando começa o teste grátis?</summary><p>O teste começa após a conexão bem-sucedida do WhatsApp e termina em 14 dias ou 100 respostas, o que ocorrer primeiro.</p></details>
         </div>
       </section>
 
       <section className="final-cta"><div className="cta-orb" aria-hidden="true">u</div><span className="section-kicker">Comece agora</span><h2>Coloque seu primeiro atendimento com IA no ar sem escrever uma linha de código.</h2><Link className="button button-coral button-large" href="/login">Criar meu agente grátis →</Link></section>
-      <footer className="site-footer"><Link className="brand-button" href="/"><Brand /></Link><div className="footer-links"><Link href="/precos">Preços</Link><Link href="/privacidade">Privacidade</Link><Link href="/termos">Termos</Link><Link href="/suporte">Suporte</Link></div><span>© 2026 Umi</span></footer>
-      <script type="application/ld+json">{JSON.stringify({ "@context": "https://schema.org", "@graph": [{ "@type": "Organization", name: "Umi", url: "/" }, { "@type": "SoftwareApplication", name: "Umi", applicationCategory: "BusinessApplication", operatingSystem: "Web", description: "Agente de IA para WhatsApp oficial que responde, qualifica e transfere conversas para uma pessoa.", offers: [{ "@type": "Offer", name: "Essencial", price: "149", priceCurrency: "BRL" }, { "@type": "Offer", name: "Pro", price: "299", priceCurrency: "BRL" }, { "@type": "Offer", name: "Escala", price: "599", priceCurrency: "BRL" }] }, { "@type": "FAQPage", mainEntity: [{ "@type": "Question", name: "A Umi usa a API oficial do WhatsApp?", acceptedAnswer: { "@type": "Answer", text: "Sim. A integração prevista é a WhatsApp Cloud API da Meta." } }, { "@type": "Question", name: "Uma pessoa pode assumir a conversa?", acceptedAnswer: { "@type": "Answer", text: "Sim. O cliente pode pedir uma pessoa e a equipe pode pausar ou retomar o agente pela inbox." } }] }] })}</script>
+      <footer className="site-footer"><Link className="brand-button" href="/"><Brand /></Link><div className="footer-links"><Link href="/catalogo-whatsapp">Catálogo</Link><Link href="/precos">Preços</Link><Link href="/privacidade">Privacidade</Link><Link href="/termos">Termos</Link><Link href="/suporte">Suporte</Link></div><span>© 2026 Umi</span></footer>
+      <script type="application/ld+json">{JSON.stringify({ "@context": "https://schema.org", "@graph": [{ "@type": "Organization", name: "Umi", url: "/" }, { "@type": "SoftwareApplication", name: "Umi", applicationCategory: "BusinessApplication", operatingSystem: "Web", description: "Agente de IA multimodal para WhatsApp que entende textos, imagens, mensagens de voz e áudios compatíveis, apresenta produtos do catálogo e transfere conversas para uma pessoa.", offers: [{ "@type": "Offer", name: "Essencial", price: "196.68", priceCurrency: "BRL" }, { "@type": "Offer", name: "Pro", price: "394.68", priceCurrency: "BRL" }, { "@type": "Offer", name: "Escala", price: "790.68", priceCurrency: "BRL" }] }, { "@type": "FAQPage", mainEntity: [{ "@type": "Question", name: "Como conecto o WhatsApp?", acceptedAnswer: { "@type": "Answer", text: "O painel mostra o método disponível e guia a conexão do número." } }, { "@type": "Question", name: "Uma pessoa pode assumir a conversa?", acceptedAnswer: { "@type": "Answer", text: "Sim. O cliente pode pedir uma pessoa e a equipe pode pausar ou retomar o agente pela inbox." } }] }] })}</script>
     </main>
   );
 }

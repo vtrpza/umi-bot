@@ -2943,6 +2943,41 @@ h3 {
   line-height: 1.5;
 }
 
+.whatsapp-qr {
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  margin-top: 18px;
+  border: 1px solid #d8e0d9;
+  border-radius: 15px;
+  padding: 22px;
+  background: #fff;
+  text-align: left;
+}
+
+.whatsapp-qr h3,
+.whatsapp-qr p {
+  margin: 0;
+  color: var(--teal);
+}
+
+.whatsapp-qr img {
+  width: min(320px, 100%);
+  height: auto;
+  border-radius: 10px;
+}
+
+.whatsapp-qr ol {
+  display: grid;
+  gap: 8px;
+  width: min(420px, 100%);
+  margin: 0;
+  padding-left: 22px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
 .connection-notes {
   margin-top: 22px;
   border-top: 1px solid #e1e5de;

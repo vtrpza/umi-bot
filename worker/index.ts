@@ -9,6 +9,9 @@ import {
 } from "./integration-router";
 import type { IntegrationEvent } from "./integration-events";
 
+export { ContainerProxy } from "@cloudflare/containers";
+export { BaileysBridgeContainer } from "./baileys-container";
+
 function jsonError(status: number, code: string, message: string): Response {
   return Response.json({ error: message, code }, { status });
 }

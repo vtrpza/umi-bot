@@ -22,6 +22,20 @@ const META_ID = /^\d{5,30}$/;
 const PHONE = /^\d{7,20}$/;
 const MESSAGE_ID = /^[A-Za-z0-9._~+/=-]{8,512}$/;
 const WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MEDIA_SHA256 = /^[0-9a-f]{64}$/i;
+const IMAGE_BYTES = 5 * 1024 * 1024;
+const AUDIO_BYTES = 16 * 1024 * 1024;
+const META_REQUEST_TIMEOUT_MS = 10_000;
+const META_DOWNLOAD_TIMEOUT_MS = 30_000;
+
+export type MetaMediaKind = "image" | "audio";
+
+export type MetaMediaMetadata = {
+  id: string;
+  mimeType: string;
+  sha256: string;
+  caption: string | null;
+};
 
 export type MetaMessageEvent = IntegrationEvent & {
   provider: "meta";
@@ -32,6 +46,7 @@ export type MetaMessageEvent = IntegrationEvent & {
   timestamp: string;
   messageType: string;
   text: string | null;
+  media: MetaMediaMetadata | null;
 };
 
 export type MetaStatusEvent = IntegrationEvent & {
@@ -70,6 +85,57 @@ function unixTimestamp(value: unknown): string | null {
   const milliseconds = seconds * 1_000;
   return milliseconds >= Date.UTC(2000, 0, 1) && milliseconds <= Date.UTC(2100, 0, 1)
     ? new Date(milliseconds).toISOString()
+    : null;
+}
+
+function normalizedMimeType(value: unknown): string | null {
+  const mimeType = boundedString(value, 120)?.toLowerCase() ?? null;
+  return mimeType && /^[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;\s*codecs=opus)?$/.test(mimeType)
+    ? mimeType
+    : null;
+}
+
+function baseMimeType(value: string): string {
+  return value.split(";", 1)[0].trim();
+}
+
+export function whatsAppMediaLimit(kind: MetaMediaKind, mimeType: string): number | null {
+  const base = baseMimeType(mimeType);
+  if (kind === "image") return ["image/jpeg", "image/png"].includes(base) ? IMAGE_BYTES : null;
+  if (!["audio/aac", "audio/mp4", "audio/mpeg", "audio/amr", "audio/ogg"].includes(base)) return null;
+  return base === "audio/ogg" && !/;\s*codecs=opus$/.test(mimeType) ? null : AUDIO_BYTES;
+}
+
+export function hasWhatsAppMediaSignature(bytes: Uint8Array, mimeType: string): boolean {
+  const base = baseMimeType(mimeType);
+  if (base === "image/jpeg") return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (base === "image/png") {
+    return bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+      && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+  }
+  if (base === "audio/mp4") return bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+  if (base === "audio/amr") return String.fromCharCode(...bytes.slice(0, 9)).startsWith("#!AMR");
+  if (base === "audio/ogg") {
+    return String.fromCharCode(...bytes.slice(0, 64)).startsWith("OggS")
+      && String.fromCharCode(...bytes.slice(0, 64)).includes("OpusHead");
+  }
+  if (base === "audio/aac") return bytes[0] === 0xff && (bytes[1] & 0xf6) === 0xf0;
+  return base === "audio/mpeg"
+    && ((bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33)
+      || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0));
+}
+
+function messageMedia(message: Record<string, unknown>, kind: MetaMediaKind): MetaMediaMetadata | null {
+  const value = message[kind];
+  if (!isRecord(value)) return null;
+  const id = validId(value.id, META_ID, 30);
+  const mimeType = normalizedMimeType(value.mime_type);
+  const sha256 = validId(value.sha256, MEDIA_SHA256, 64);
+  const caption = kind === "image" && value.caption !== undefined
+    ? boundedString(value.caption, 1_024)
+    : null;
+  return id && mimeType && sha256
+    ? { id, mimeType, sha256: sha256.toLowerCase(), caption }
     : null;
 }
 
@@ -147,6 +213,9 @@ export function normalizeMetaWebhook(
         const text = messageType === "text" && isRecord(message.text)
           ? boundedString(message.text.body, 4_096)
           : null;
+        const media = messageType === "image" || messageType === "audio"
+          ? messageMedia(message, messageType)
+          : null;
         events.push({
           provider: "meta",
           eventKey: `meta:message:${messageId}`,
@@ -159,6 +228,7 @@ export function normalizeMetaWebhook(
           timestamp,
           messageType,
           text,
+          media,
         });
       }
 
@@ -196,14 +266,17 @@ export function routeInboundMessage(
   conversationMode: ConversationMode,
 ): { action: "reply" | "handoff" | "ignore"; reason: string } {
   if (conversationMode === "human") return { action: "ignore", reason: "human_active" };
-  if (message.messageType !== "text") {
+  if (!["text", "image", "audio"].includes(message.messageType)) {
     return { action: "handoff", reason: "unsupported_media" };
   }
-  if (!message.text) return { action: "handoff", reason: "invalid_text" };
+  if (!message.text) return { action: "handoff", reason: `invalid_${message.messageType}` };
   if (/\bHUMANO\b/iu.test(message.text)) {
     return { action: "handoff", reason: "human_requested" };
   }
-  return { action: "reply", reason: conversationMode === "closed" ? "conversation_reopened" : "text" };
+  return {
+    action: "reply",
+    reason: conversationMode === "closed" ? "conversation_reopened" : message.messageType,
+  };
 }
 
 export function isWithinCustomerServiceWindow(
@@ -227,40 +300,44 @@ type SendTextInput = {
   now?: number;
 };
 
-export async function sendWhatsAppText(
-  input: SendTextInput,
-  fetcher: typeof fetch = fetch,
-): Promise<{ messageId: string }> {
+type ValidSend = {
+  apiVersion: string;
+  phoneNumberId: string;
+  accessToken: string;
+  to: string;
+  replyToMessageId: string | null;
+};
+
+function validSend(input: Omit<SendTextInput, "text">): ValidSend {
   const apiVersion = validId(input.apiVersion, GRAPH_VERSION, 16);
   const phoneNumberId = validId(input.phoneNumberId, META_ID, 30);
   const to = validId(input.to, PHONE, 20);
-  const text = boundedString(input.text, 4_096);
   const accessToken = boundedString(input.accessToken, 4_096);
   const replyToMessageId = input.replyToMessageId
     ? validId(input.replyToMessageId, MESSAGE_ID)
     : null;
-  if (!apiVersion || !phoneNumberId || !to || !text || !accessToken || (input.replyToMessageId && !replyToMessageId)) {
+  if (!apiVersion || !phoneNumberId || !to || !accessToken || (input.replyToMessageId && !replyToMessageId)) {
     throw new IntegrationInputError("INVALID_META_SEND", "Dados de envio para a Meta inválidos.");
   }
   if (!isWithinCustomerServiceWindow(input.lastInboundAt, input.now ?? Date.now())) {
     throw new IntegrationInputError("SERVICE_WINDOW_CLOSED", "A janela de atendimento de 24 horas encerrou.");
   }
+  return { apiVersion, phoneNumberId, accessToken, to, replyToMessageId };
+}
 
-  const body: Record<string, unknown> = {
-    messaging_product: "whatsapp",
-    recipient_type: "individual",
-    to,
-    type: "text",
-    text: { preview_url: false, body: text },
-  };
-  if (replyToMessageId) body.context = { message_id: replyToMessageId };
-
+async function postWhatsAppMessage(
+  input: ValidSend,
+  body: Record<string, unknown>,
+  fetcher: typeof fetch,
+): Promise<{ messageId: string }> {
+  if (input.replyToMessageId) body.context = { message_id: input.replyToMessageId };
   let response: Response;
   try {
-    response = await fetcher(`https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`, {
+    response = await fetcher(`https://graph.facebook.com/${input.apiVersion}/${input.phoneNumberId}/messages`, {
       method: "POST",
-      headers: { authorization: `Bearer ${accessToken}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${input.accessToken}`, "content-type": "application/json" },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
     });
   } catch {
     throw new MetaApiError(0, "unknown");
@@ -272,6 +349,205 @@ export async function sendWhatsAppText(
     : null;
   if (!messageId) throw new MetaApiError(502, "unknown");
   return { messageId };
+}
+
+export async function sendWhatsAppText(
+  input: SendTextInput,
+  fetcher: typeof fetch = fetch,
+): Promise<{ messageId: string }> {
+  const text = boundedString(input.text, 4_096);
+  if (!text) {
+    throw new IntegrationInputError("INVALID_META_SEND", "Dados de envio para a Meta inválidos.");
+  }
+  const valid = validSend(input);
+  return postWhatsAppMessage(valid, {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: valid.to,
+    type: "text",
+    text: { preview_url: false, body: text },
+  }, fetcher);
+}
+
+export type SendWhatsAppMediaInput = Omit<SendTextInput, "text"> & (
+  | { type: "image"; file: Blob; caption?: string }
+  | { type: "audio"; file: Blob; voice?: boolean }
+);
+
+function mediaFileName(kind: MetaMediaKind, mimeType: string): string {
+  const extension = new Map([
+    ["image/jpeg", "jpg"], ["image/png", "png"], ["audio/aac", "aac"],
+    ["audio/mp4", "m4a"], ["audio/mpeg", "mp3"], ["audio/amr", "amr"], ["audio/ogg", "ogg"],
+  ]).get(baseMimeType(mimeType));
+  return `${kind}.${extension ?? "bin"}`;
+}
+
+export async function sendWhatsAppMedia(
+  input: SendWhatsAppMediaInput,
+  fetcher: typeof fetch = fetch,
+): Promise<{ messageId: string; mediaId: string }> {
+  const valid = validSend(input);
+  const mimeType = normalizedMimeType(input.file.type);
+  const maxBytes = mimeType ? whatsAppMediaLimit(input.type, mimeType) : null;
+  const caption = input.type === "image" && input.caption !== undefined
+    ? boundedString(input.caption, 1_024)
+    : null;
+  if (
+    !mimeType || !maxBytes || !input.file.size || input.file.size > maxBytes
+    || (input.type === "image" && input.caption !== undefined && !caption)
+  ) {
+    throw new IntegrationInputError("INVALID_META_MEDIA", "Mídia para envio inválida ou fora do limite.");
+  }
+  const signature = new Uint8Array(await input.file.slice(0, 64).arrayBuffer());
+  if (!hasWhatsAppMediaSignature(signature, mimeType)) {
+    throw new IntegrationInputError("INVALID_META_MEDIA", "O conteúdo da mídia não corresponde ao tipo informado.");
+  }
+
+  const form = new FormData();
+  form.set("messaging_product", "whatsapp");
+  form.set("file", input.file, mediaFileName(input.type, mimeType));
+  let uploaded: Response;
+  try {
+    uploaded = await fetcher(`https://graph.facebook.com/${valid.apiVersion}/${valid.phoneNumberId}/media`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${valid.accessToken}` },
+      body: form,
+      signal: AbortSignal.timeout(META_DOWNLOAD_TIMEOUT_MS),
+    });
+  } catch {
+    throw new MetaApiError(0, "unknown");
+  }
+  if (!uploaded.ok) throw new MetaApiError(uploaded.status, "rejected");
+  const uploadBody = await uploaded.json() as unknown;
+  const mediaId = isRecord(uploadBody) ? validId(uploadBody.id, META_ID, 30) : null;
+  if (!mediaId) throw new MetaApiError(502, "unknown");
+
+  const media: Record<string, unknown> = { id: mediaId };
+  if (caption) media.caption = caption;
+  if (input.type === "audio" && input.voice === true) media.voice = true;
+  const sent = await postWhatsAppMessage(valid, {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: valid.to,
+    type: input.type,
+    [input.type]: media,
+  }, fetcher);
+  return { ...sent, mediaId };
+}
+
+async function boundedMediaBody(response: Response, maxBytes: number): Promise<ArrayBuffer> {
+  const contentLength = Number(response.headers.get("content-length") ?? 0);
+  if (!Number.isFinite(contentLength) || contentLength < 0 || contentLength > maxBytes) {
+    throw new IntegrationInputError("MEDIA_TOO_LARGE", "A mídia excede o limite permitido.");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new MetaApiError(502, "unknown");
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new IntegrationInputError("MEDIA_TOO_LARGE", "A mídia excede o limite permitido.");
+    }
+    chunks.push(Uint8Array.from(value));
+  }
+  if (!total) throw new MetaApiError(502, "unknown");
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result.buffer;
+}
+
+function trustedMediaUrl(value: unknown): string | null {
+  const text = boundedString(value, 2_048);
+  if (!text) return null;
+  try {
+    const url = new URL(text);
+    return url.protocol === "https:" && !url.username && !url.password && !url.port
+      && (url.hostname === "lookaside.fbsbx.com" || url.hostname.endsWith(".fbcdn.net"))
+      ? url.toString()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadWhatsAppMedia(
+  input: {
+    apiVersion: string;
+    phoneNumberId: string;
+    accessToken: string;
+    type: MetaMediaKind;
+    media: MetaMediaMetadata;
+  },
+  fetcher: typeof fetch = fetch,
+): Promise<{ id: string; mimeType: string; sha256: string; bytes: number; file: Blob }> {
+  const apiVersion = validId(input.apiVersion, GRAPH_VERSION, 16);
+  const phoneNumberId = validId(input.phoneNumberId, META_ID, 30);
+  const accessToken = boundedString(input.accessToken, 4_096);
+  const mediaId = validId(input.media.id, META_ID, 30);
+  const mimeType = normalizedMimeType(input.media.mimeType);
+  const sha256 = validId(input.media.sha256, MEDIA_SHA256, 64)?.toLowerCase() ?? null;
+  const maxBytes = mimeType ? whatsAppMediaLimit(input.type, mimeType) : null;
+  if (!apiVersion || !phoneNumberId || !accessToken || !mediaId || !mimeType || !sha256 || !maxBytes) {
+    throw new IntegrationInputError("INVALID_META_MEDIA", "Metadados da mídia inválidos.");
+  }
+
+  const metadataUrl = new URL(`https://graph.facebook.com/${apiVersion}/${mediaId}`);
+  metadataUrl.searchParams.set("phone_number_id", phoneNumberId);
+  let metadataResponse: Response;
+  try {
+    metadataResponse = await fetcher(metadataUrl, {
+      headers: { authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(META_REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    throw new MetaApiError(0, "unknown");
+  }
+  if (!metadataResponse.ok) throw new MetaApiError(metadataResponse.status, "rejected");
+  const metadata = await metadataResponse.json() as unknown;
+  const fileSize = isRecord(metadata) && /^\d{1,12}$/.test(String(metadata.file_size ?? ""))
+    ? Number(metadata.file_size)
+    : Number.NaN;
+  const mediaUrl = isRecord(metadata) ? trustedMediaUrl(metadata.url) : null;
+  if (
+    !isRecord(metadata) || metadata.messaging_product !== "whatsapp" || metadata.id !== mediaId
+    || normalizedMimeType(metadata.mime_type) !== mimeType
+    || String(metadata.sha256).toLowerCase() !== sha256
+    || !Number.isSafeInteger(fileSize) || fileSize < 1 || fileSize > maxBytes || !mediaUrl
+  ) {
+    throw new MetaApiError(502, "unknown");
+  }
+
+  let mediaResponse: Response;
+  try {
+    mediaResponse = await fetcher(mediaUrl, {
+      headers: { authorization: `Bearer ${accessToken}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(META_DOWNLOAD_TIMEOUT_MS),
+    });
+  } catch {
+    throw new MetaApiError(0, "unknown");
+  }
+  if (!mediaResponse.ok) throw new MetaApiError(mediaResponse.status, "rejected");
+  const responseMime = normalizedMimeType(mediaResponse.headers.get("content-type"));
+  if (!responseMime || baseMimeType(responseMime) !== baseMimeType(mimeType)) throw new MetaApiError(502, "unknown");
+  const body = await boundedMediaBody(mediaResponse, maxBytes);
+  if (body.byteLength !== fileSize) throw new MetaApiError(502, "unknown");
+  if (!hasWhatsAppMediaSignature(new Uint8Array(body, 0, Math.min(64, body.byteLength)), mimeType)) {
+    throw new IntegrationInputError("INVALID_META_MEDIA", "O conteúdo da mídia não corresponde ao tipo informado.");
+  }
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", body)), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+  if (digest !== sha256) throw new MetaApiError(502, "unknown");
+  return { id: mediaId, mimeType, sha256, bytes: body.byteLength, file: new Blob([body], { type: mimeType }) };
 }
 
 type EmbeddedSignupState = {

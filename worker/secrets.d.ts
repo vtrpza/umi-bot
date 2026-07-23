@@ -3,7 +3,9 @@ interface Env {
     fetch(request: Request): Promise<Response> | Response;
   };
   DB?: D1Database;
+  MEDIA?: R2Bucket;
   EVENT_QUEUE?: Queue<unknown>;
+  BAILEYS_BRIDGE?: DurableObjectNamespace;
   APP_BASE_URL?: string;
   ENVIRONMENT?: "development" | "staging" | "production";
   OPENAI_API_KEY?: string;
@@ -19,6 +21,8 @@ interface Env {
   META_SYSTEM_USER_TOKEN?: string;
   META_VERIFY_TOKEN?: string;
   META_GRAPH_VERSION?: string;
+  WHATSAPP_PROVIDER?: "meta" | "baileys";
+  BAILEYS_AUTH_ENCRYPTION_KEY?: string;
   ASAAS_API_KEY?: string;
   ASAAS_WEBHOOK_TOKEN?: string;
   ASAAS_API_URL?: string;
@@ -30,7 +34,9 @@ declare namespace Cloudflare {
       fetch(request: Request): Promise<Response> | Response;
     };
     DB?: D1Database;
+    MEDIA?: R2Bucket;
     EVENT_QUEUE?: Queue<unknown>;
+    BAILEYS_BRIDGE?: DurableObjectNamespace;
     APP_BASE_URL?: string;
     ENVIRONMENT?: "development" | "staging" | "production";
     OPENAI_API_KEY?: string;
@@ -46,6 +52,8 @@ declare namespace Cloudflare {
     META_SYSTEM_USER_TOKEN?: string;
     META_VERIFY_TOKEN?: string;
     META_GRAPH_VERSION?: string;
+    WHATSAPP_PROVIDER?: "meta" | "baileys";
+    BAILEYS_AUTH_ENCRYPTION_KEY?: string;
     ASAAS_API_KEY?: string;
     ASAAS_WEBHOOK_TOKEN?: string;
     ASAAS_API_URL?: string;

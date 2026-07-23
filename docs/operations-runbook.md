@@ -16,7 +16,7 @@ Migrações são aplicadas manualmente antes do deploy. Nunca executar migraçã
 4. `npm test`
 5. `npm run db:migrate:staging`
 6. `npm run deploy:staging`
-7. Smoke de login, upload, teste, conexão Meta, inbound, handoff, checkout e cancelamento.
+7. Smoke de login, upload, teste, conexão WhatsApp, inbound, handoff, checkout e cancelamento.
 8. Restaurar um snapshot D1 em staging e comparar contagens/constraints.
 9. Aplicar migração de produção.
 10. Publicar produção e repetir smoke sem dados de cliente.
@@ -24,6 +24,8 @@ Migrações são aplicadas manualmente antes do deploy. Nunca executar migraçã
 ## Webhooks e fila
 
 - Meta inválida: confirmar `X-Hub-Signature-256`, secret do ambiente e raw body; não enfileirar.
+- Baileys: acompanhar `baileys_bridge_started`, conexão, reconexão e `baileys_event_delivery_failed`; nunca registrar QR, telefone ou auth state.
+- Auth Baileys: objetos ficam em `baileys-auth/{connectionId}/...`, cifrados por `BAILEYS_AUTH_ENCRYPTION_KEY`; perda ou troca da chave exige reconectar os números.
 - Asaas inválido: confirmar `asaas-access-token`; redirect nunca corrige entitlement.
 - Duplicata: consultar `webhook_events` e IDs do provedor; nunca apagar a linha para “tentar de novo”.
 - `send_unknown`: não reenviar automaticamente. Pausar a conversa, conferir no WhatsApp e decidir manualmente.
@@ -56,7 +58,7 @@ Exemplos: vazamento entre workspaces, cobrança ou mensagem duplicada, segredo e
 - Mensagem bruta: redigir após 24 horas.
 - Lead estruturado: excluir após 12 meses.
 - Cancelamento: acesso até fim do período pago e depois 30 dias em modo exportação.
-- Fim da exportação: desassinar Meta, remover arquivos/vector store, revogar autenticação e apagar dados operacionais.
+- Fim da exportação: desassinar Meta ou destruir a sessão Baileys, remover auth state, arquivos/vector store e dados operacionais.
 - Manter apenas chaves pseudônimas e registro de cobrança necessário à obrigação fiscal definida pelo contador.
 
 Falha em exclusão externa bloqueia a limpeza local e gera alerta redigido; isso preserva a possibilidade de retry seguro.

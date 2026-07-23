@@ -24,13 +24,13 @@ export const metadata: Metadata = {
     template: "%s | Umi",
   },
   description:
-    "Ensine a Umi com as informações da sua empresa, conecte o WhatsApp oficial e acompanhe respostas, qualificação e handoff pelo celular.",
+    "Ensine a Umi com as informações da sua empresa, conecte o WhatsApp e acompanhe respostas, qualificação e handoff pelo celular.",
   alternates: { canonical: "/" },
   manifest: "/manifest.webmanifest",
   icons: { icon: "/favicon.ico" },
   openGraph: {
     title: "Agente de IA para WhatsApp que atende e qualifica | Umi",
-    description: "Responda, qualifique e chame uma pessoa na hora certa. WhatsApp oficial, sem código.",
+    description: "Responda, qualifique e chame uma pessoa na hora certa pelo WhatsApp, sem código.",
     type: "website",
     locale: "pt_BR",
     siteName: "Umi",
@@ -39,7 +39,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary",
     title: "Agente de IA para WhatsApp que atende e qualifica | Umi",
-    description: "Responda, qualifique e chame uma pessoa na hora certa. WhatsApp oficial, sem código.",
+    description: "Responda, qualifique e chame uma pessoa na hora certa pelo WhatsApp, sem código.",
   },
   robots: { index: true, follow: true },
   verification: {
