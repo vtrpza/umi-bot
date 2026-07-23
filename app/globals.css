@@ -4261,3 +4261,198 @@ h3 {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* --- Skeletons --------------------------------------------------------- */
+.skeleton {
+  display: block;
+  border-radius: 12px;
+  background: linear-gradient(90deg, var(--teal-soft) 0%, #eef5ef 50%, var(--teal-soft) 100%);
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes skeleton-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.dashboard-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px 0;
+}
+
+/* --- Toasts ----------------------------------------------------------- */
+.toaster {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(92vw, 380px);
+  pointer-events: none;
+}
+
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  font-size: 0.92rem;
+  animation: toast-in 0.2s ease;
+}
+
+.toast > span { flex: 1; }
+
+.toast-success { border-left: 4px solid var(--teal); }
+.toast-error { border-left: 4px solid var(--coral); }
+.toast-info { border-left: 4px solid var(--teal-2); }
+
+.toast-close {
+  background: none;
+  border: none;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.toast-close:hover { color: var(--ink); }
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateX(16px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* --- WhatsApp pair method toggle + code panel ------------------------- */
+.pair-method-toggle {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  background: var(--teal-soft);
+  border-radius: 12px;
+  margin: 16px 0;
+}
+
+.pair-method-toggle button {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--teal);
+  font: inherit;
+  font-weight: 600;
+  padding: 10px 16px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+
+.pair-method-toggle button.active {
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: var(--shadow-soft);
+}
+
+.whatsapp-pair-code {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+
+.whatsapp-pair-code .muted {
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+
+.pairing-code-display {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+  background: var(--teal-soft);
+  border-radius: 12px;
+}
+
+.pairing-code-value {
+  font-family: var(--font-geist-mono), ui-monospace, monospace;
+  font-size: 1.6rem;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  color: var(--teal);
+}
+
+.pair-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.92rem;
+}
+
+/* --- Connect waiting spinner ------------------------------------------ */
+.connect-waiting {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 4px 0 0;
+}
+
+.connect-waiting::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--teal-soft);
+  border-top-color: var(--teal);
+  animation: connect-spin 0.7s linear infinite;
+  flex: none;
+}
+
+@keyframes connect-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* --- Route error fallback --------------------------------------------- */
+.route-error {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 40px 0;
+  max-width: 520px;
+}
+
+.route-error h1 { margin: 0; }
+.route-error p { color: var(--muted); margin: 0; }
+
+.route-error-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+@media (max-width: 720px) {
+  .pair-method-toggle {
+    display: flex;
+    margin: 16px 0;
+  }
+}

@@ -59,3 +59,18 @@ test("Baileys messages and receipts are idempotency-ready", () => {
   assert.match(router, /processWhatsAppStatus/);
   assert.match(router, /WHEN \?1 = 'read' THEN 'read'/);
 });
+
+test("pairing code offers a QR-free path validated to Brazilian numbers", () => {
+  assert.match(router, /\/api\/whatsapp\/connect\/pair/);
+  assert.match(router, /\^55\\d\{10,11\}\$/);
+  assert.match(router, /requestBaileysPairingCode/);
+  assert.match(router, /baileys\.connect\.pair_requested/);
+  assert.match(transport, /requestBaileysPairingCode/);
+  assert.match(transport, /\/sessions\/\$\{encodeURIComponent\(connectionId\)\}\/pair/);
+  assert.match(bridge, /requestPairingCode\(phone\)/);
+  assert.match(bridge, /pairingCode/);
+  assert.doesNotMatch(bridge, /console\.\w+\(.*phone/);
+  assert.match(page, /pairingMode/);
+  assert.match(page, /startAndPair/);
+  assert.match(page, /api\/whatsapp\/connect\/pair/);
+});

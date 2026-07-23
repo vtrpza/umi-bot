@@ -34,6 +34,7 @@ import {
   WhatsAppTransportError,
   baileysSessionStatus,
   destroyBaileysSession,
+  requestBaileysPairingCode,
   sendWhatsAppMediaTransport,
   sendWhatsAppTextTransport,
   startBaileysSession,
@@ -1129,6 +1130,28 @@ async function completeWhatsAppConnection(request: Request, env: Env): Promise<R
   return json({ connected: true, displayPhone: connection.display_phone || null });
 }
 
+async function pairWhatsAppConnection(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "POST") return methodNotAllowed("POST");
+  const { db, session, workspace } = await privateWorkspace(request, env);
+  if (!session.isSuper && ["canceled", "export_only"].includes(workspace.status)) {
+    throw new RouterError(403, "WORKSPACE_READ_ONLY", "Esta conta está disponível apenas para consulta.");
+  }
+  const body = await bodyRecord(request);
+  const phone = typeof body.phone === "string" ? body.phone.replace(/\D/g, "") : "";
+  if (!/^55\d{10,11}$/.test(phone)) {
+    throw new IntegrationInputError("INVALID_PHONE", "Informe um número brasileiro válido com DDD.");
+  }
+  const connection = await db.prepare(
+    `SELECT id, provider, status FROM whatsapp_connections WHERE workspace_id = ?1 LIMIT 1`,
+  ).bind(workspace.id).first<{ id: string; provider: WhatsAppProvider; status: string }>();
+  if (!connection || connection.provider !== "baileys" || !["pending", "connected"].includes(connection.status)) {
+    throw new RouterError(409, "WHATSAPP_PAIR_SESSION_REQUIRED", "Inicie a conexão antes de solicitar o código.");
+  }
+  const result = await requestBaileysPairingCode(env, connection.id, phone);
+  await recordAudit(db, workspace.id, "baileys.connect.pair_requested", {}, session.userId);
+  return json(result);
+}
+
 async function disconnectWhatsApp(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") return methodNotAllowed("POST");
   const { db, session, workspace } = await privateWorkspace(request, env);
@@ -1726,6 +1749,7 @@ const PRIVATE_ROUTES = new Set([
   "/api/whatsapp/connect/status",
   "/api/whatsapp/connect/complete",
   "/api/whatsapp/connect/disconnect",
+  "/api/whatsapp/connect/pair",
   "/api/meta/connect/start",
   "/api/meta/connect/complete",
   "/api/meta/connect/disconnect",
@@ -1745,6 +1769,7 @@ export async function handleIntegrationHttp(request: Request, env: Env): Promise
     if (path === "/api/whatsapp/connect/status") return await whatsappConnectionStatus(request, env);
     if (path === "/api/whatsapp/connect/complete") return await completeWhatsAppConnection(request, env);
     if (path === "/api/whatsapp/connect/disconnect") return await disconnectWhatsApp(request, env);
+    if (path === "/api/whatsapp/connect/pair") return await pairWhatsAppConnection(request, env);
     if (path === "/api/meta/connect/start") return await startMetaConnection(request, env);
     if (path === "/api/meta/connect/complete") return await completeMetaConnection(request, env);
     if (path === "/api/meta/connect/disconnect") return await disconnectMeta(request, env);

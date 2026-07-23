@@ -65,6 +65,7 @@ export async function startBaileysSession(env: Env, connectionId: string) {
   return bridgeJson<{
     status: "pending" | "connected" | "reconnecting" | "failed";
     qr: string | null;
+    pairingCode: string | null;
     displayPhone: string | null;
     error: string | null;
   }>(env, `/sessions/${encodeURIComponent(connectionId)}/start`, { method: "POST" });
@@ -74,9 +75,18 @@ export async function baileysSessionStatus(env: Env, connectionId: string) {
   return bridgeJson<{
     status: "pending" | "connected" | "reconnecting" | "failed";
     qr: string | null;
+    pairingCode: string | null;
     displayPhone: string | null;
     error: string | null;
   }>(env, `/sessions/${encodeURIComponent(connectionId)}`);
+}
+
+export async function requestBaileysPairingCode(env: Env, connectionId: string, phone: string) {
+  return bridgeJson<{ pairingCode: string }>(
+    env,
+    `/sessions/${encodeURIComponent(connectionId)}/pair`,
+    { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ phone }) },
+  );
 }
 
 export async function destroyBaileysSession(env: Env, connectionId: string): Promise<void> {

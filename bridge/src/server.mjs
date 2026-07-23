@@ -50,6 +50,7 @@ function publicState(entry) {
   return {
     status: entry.status,
     qr: entry.qr,
+    pairingCode: entry.pairingCode || null,
     displayPhone: entry.displayPhone,
     error: entry.error,
   };
@@ -123,6 +124,7 @@ async function connect(entry) {
     if (update.connection === "open") {
       entry.status = "connected";
       entry.qr = null;
+      entry.pairingCode = null;
       entry.error = null;
       entry.attempt = 0;
       entry.displayPhone = phoneFromJid(auth.state.creds.me?.id);
@@ -214,6 +216,7 @@ async function startSession(id, fresh = false) {
     id,
     status: "pending",
     qr: null,
+    pairingCode: null,
     displayPhone: null,
     error: null,
     attempt: 0,
@@ -313,12 +316,31 @@ async function sendMessage(entry, request) {
   return { messageId: `${entry.id}:${sent.key.id}` };
 }
 
+// Pairing code: alternative to QR for devices that can't scan (mobile-first).
+// Phone is normalized to digits; the worker enforces the Brazilian shape.
+// ponytail: log only state/name, never the phone or code (PII rule).
+async function requestPairingCode(entry, request) {
+  if (!entry.socket) throw Object.assign(new Error("WHATSAPP_SESSION_NOT_READY"), { status: 409 });
+  if (entry.auth?.state?.creds?.registered) throw Object.assign(new Error("WHATSAPP_ALREADY_REGISTERED"), { status: 409 });
+  const body = await requestBody(request);
+  const phone = typeof body?.phone === "string" ? body.phone.replace(/\D/g, "") : "";
+  if (!/^55\d{10,11}$/.test(phone)) throw Object.assign(new Error("INVALID_PHONE"), { status: 400 });
+  try {
+    const code = await entry.socket.requestPairingCode(phone);
+    entry.pairingCode = code;
+    return { pairingCode: code };
+  } catch (error) {
+    console.error(JSON.stringify({ event: "baileys_pairing_failed", connectionId: entry.id, name: error?.name || "unknown" }));
+    throw Object.assign(new Error("WHATSAPP_PAIRING_UNAVAILABLE"), { status: 503 });
+  }
+}
+
 async function route(request) {
   const url = new URL(request.url);
   if (url.pathname === "/health" && request.method === "GET") {
     return Response.json({ ok: true, sessions: sessions.size });
   }
-  const match = url.pathname.match(/^\/sessions\/([0-9a-f-]{36})(?:\/(start|messages))?$/i);
+  const match = url.pathname.match(/^\/sessions\/([0-9a-f-]{36})(?:\/(start|messages|pair))?$/i);
   if (!match) return Response.json({ code: "NOT_FOUND" }, { status: 404 });
   const [, id, action] = match;
   if (action === "start" && request.method === "POST") {
@@ -326,6 +348,9 @@ async function route(request) {
   }
   const entry = sessions.get(id);
   if (!entry) return Response.json({ code: "WHATSAPP_SESSION_NOT_FOUND" }, { status: 404 });
+  if (action === "pair" && request.method === "POST") {
+    return Response.json(await requestPairingCode(entry, request));
+  }
   if (!action && request.method === "GET") return Response.json(publicState(entry));
   if (!action && request.method === "DELETE") {
     await stopSession(entry);
