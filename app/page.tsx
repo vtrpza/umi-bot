@@ -1653,6 +1653,20 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
 
   if (view === "wizard") {
     const inAppShell = mode === "edit";
+    const wizardFooter = (
+      <footer className="wizard-footer" aria-label="Navegação das etapas">
+        {step === 0 && inAppShell ? (
+          <span aria-hidden="true" />
+        ) : (
+          <button className="button button-secondary" type="button" disabled={savingAgent || savingProduct} onClick={() => step === 0 ? void saveAndExit() : setStep((current) => current - 1)}>{step === 0 ? "Salvar e sair" : "Voltar"}</button>
+        )}
+        {step < steps.length - 1 ? (
+          <button className="button button-primary" type="button" disabled={!canContinue || savingAgent || savingProduct || uploading} onClick={() => void continueWizard()}>{savingAgent || savingProduct ? "Salvando…" : "Continuar"} <span aria-hidden="true">→</span></button>
+        ) : (
+          <button className="button button-primary" type="button" disabled={savingAgent} onClick={() => void finishAgent()}>{savingAgent ? "Salvando…" : "Salvar e ir ao painel"} <span aria-hidden="true">✓</span></button>
+        )}
+      </footer>
+    );
     return (
       <main className={inAppShell ? "app-shell" : "wizard-shell"}>
         <Toaster />
@@ -1927,14 +1941,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
           </div>
 
           {agentError ? <p className="wizard-save-error" role="alert">{agentError}</p> : null}
-          <footer className="wizard-footer">
-            <button className="button button-secondary" type="button" disabled={savingAgent || savingProduct} onClick={() => step === 0 ? void saveAndExit() : setStep((current) => current - 1)}>{step === 0 ? "Salvar e sair" : "Voltar"}</button>
-            {step < steps.length - 1 ? (
-              <button className="button button-primary" type="button" disabled={!canContinue || savingAgent || savingProduct || uploading} onClick={() => void continueWizard()}>{savingAgent || savingProduct ? "Salvando…" : "Continuar"} <span aria-hidden="true">→</span></button>
-            ) : (
-              <button className="button button-primary" type="button" disabled={savingAgent} onClick={() => void finishAgent()}>{savingAgent ? "Salvando…" : "Salvar e ir ao painel"} <span aria-hidden="true">✓</span></button>
-            )}
-          </footer>
+          {wizardFooter}
         </section>
         {inAppShell ? bottomNav : null}
       </main>
