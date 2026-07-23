@@ -3703,7 +3703,6 @@ h3 {
   gap: 12px;
   border-top: 1px solid #e7e9e3;
   padding: 12px 42px calc(12px + env(safe-area-inset-bottom));
-  background: var(--paper);
   box-shadow: 0 -8px 24px rgba(18, 63, 59, 0.07);
 }
 
