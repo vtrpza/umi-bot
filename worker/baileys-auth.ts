@@ -77,6 +77,13 @@ function authPath(connectionId: string, key: string): string {
   return `${AUTH_PREFIX}${connectionId}/${key}`;
 }
 
+/** Shared-secret gate on umi.internal requests (P1-1). Allows dev without the secret. */
+export function bridgeAuthorized(request: Request, env: Env): boolean {
+  const expected = env.BAILEYS_BRIDGE_TOKEN?.trim();
+  if (!expected) return true;
+  return request.headers.get("authorization") === `Bearer ${expected}`;
+}
+
 async function deletePrefix(bucket: R2Bucket, connectionId: string): Promise<void> {
   let cursor: string | undefined;
   do {
@@ -97,6 +104,7 @@ export async function deleteBaileysAuthState(env: Env, connectionId: string): Pr
 export async function handleBaileysAuthRequest(request: Request, env: Env): Promise<Response | null> {
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/auth/")) return null;
+  if (!bridgeAuthorized(request, env)) return Response.json({ code: "UNAUTHORIZED" }, { status: 401 });
   if (!env.MEDIA) return Response.json({ code: "MEDIA_NOT_CONFIGURED" }, { status: 503 });
   const secret = env.BAILEYS_AUTH_ENCRYPTION_KEY?.trim();
   if (!secret) return Response.json({ code: "BAILEYS_AUTH_NOT_CONFIGURED" }, { status: 503 });

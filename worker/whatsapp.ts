@@ -9,6 +9,11 @@ import {
 
 export type WhatsAppProvider = "meta" | "baileys";
 
+/** Meta Cloud API is fully dormant until "second notice" (set WHATSAPP_PROVIDER=meta). */
+export function metaEnabled(env: Env): boolean {
+  return env.WHATSAPP_PROVIDER?.trim() === "meta";
+}
+
 export type WhatsAppConnection = {
   id: string;
   provider: WhatsAppProvider;
@@ -35,15 +40,17 @@ function bridge(env: Env) {
   );
 }
 
-async function bridgeJson<T>(env: Env, path: string, init?: RequestInit): Promise<T> {
+async function bridgeJson<T>(env: Env, path: string, init?: RequestInit, timeoutMs = 20_000): Promise<T> {
   let response: Response;
   try {
     response = await bridge(env).containerFetch(`http://container${path}`, {
       ...init,
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     console.error(JSON.stringify({
       event: "baileys_bridge_fetch_failed",
+      timed_out: error instanceof Error && error.name === "TimeoutError",
       name: error instanceof Error ? error.name : "unknown",
       message: error instanceof Error ? error.message.slice(0, 300) : "unknown",
     }));
@@ -103,6 +110,7 @@ export async function sendWhatsAppTextTransport(input: {
   fetcher?: typeof fetch;
 }): Promise<{ messageId: string }> {
   if (input.connection.provider === "meta") {
+    if (!metaEnabled(input.env)) throw new WhatsAppTransportError("rejected", 410);
     try {
       return await sendWhatsAppText({
         apiVersion: input.env.META_GRAPH_VERSION?.trim() ?? "",
@@ -137,6 +145,7 @@ export async function sendWhatsAppMediaTransport(input: {
   voice?: boolean;
 }): Promise<{ messageId: string; mediaId: string }> {
   if (input.connection.provider === "meta") {
+    if (!metaEnabled(input.env)) throw new WhatsAppTransportError("rejected", 410);
     try {
       return await sendWhatsAppMedia({
         apiVersion: input.env.META_GRAPH_VERSION?.trim() ?? "",

@@ -34,13 +34,14 @@ import {
   WhatsAppTransportError,
   baileysSessionStatus,
   destroyBaileysSession,
+  metaEnabled,
   requestBaileysPairingCode,
   sendWhatsAppMediaTransport,
   sendWhatsAppTextTransport,
   startBaileysSession,
   type WhatsAppProvider,
 } from "./whatsapp";
-import { deleteBaileysAuthState } from "./baileys-auth";
+import { bridgeAuthorized, deleteBaileysAuthState } from "./baileys-auth";
 import {
   OpenAIError,
   deleteKnowledgeFile,
@@ -1019,7 +1020,7 @@ async function disconnectMeta(request: Request, env: Env): Promise<Response> {
 }
 
 function newConnectionProvider(env: Env): WhatsAppProvider {
-  const provider = env.WHATSAPP_PROVIDER?.trim() || "meta";
+  const provider = env.WHATSAPP_PROVIDER?.trim() || "baileys";
   if (provider !== "meta" && provider !== "baileys") {
     throw new RouterError(503, "WHATSAPP_PROVIDER_INVALID", "A conexão do WhatsApp não está configurada.");
   }
@@ -1107,6 +1108,7 @@ async function whatsappConnectionStatus(request: Request, env: Env): Promise<Res
     return json({ method: newConnectionProvider(env) === "meta" ? "embedded_signup" : "qr", status: "disconnected", connected: false });
   }
   if (connection.provider === "meta") {
+    if (!metaEnabled(env)) return json({ method: "qr", status: "disconnected", connected: false });
     return json({ method: "embedded_signup", status: connection.status, connected: connection.status === "connected", displayPhone: connection.display_phone || null });
   }
   const state = await baileysSessionStatus(env, connection.id);
@@ -1119,7 +1121,10 @@ async function completeWhatsAppConnection(request: Request, env: Env): Promise<R
   const provider = await db.prepare(
     "SELECT provider FROM whatsapp_connections WHERE workspace_id = ?1 LIMIT 1",
   ).bind(workspace.id).first<WhatsAppProvider>("provider");
-  if (provider !== "baileys") return completeMetaConnection(request, env);
+  if (provider !== "baileys") {
+    if (!metaEnabled(env)) throw new RouterError(410, "META_DISABLED", "A integração Meta está temporariamente desativada.");
+    return completeMetaConnection(request, env);
+  }
   const connection = await db.prepare(
     `SELECT status, display_phone FROM whatsapp_connections
      WHERE workspace_id = ?1 AND provider = 'baileys' LIMIT 1`,
@@ -1160,8 +1165,8 @@ async function disconnectWhatsApp(request: Request, env: Env): Promise<Response>
      WHERE workspace_id = ?1 AND status <> 'disconnected' LIMIT 1`,
   ).bind(workspace.id).first<{ id: string; provider: WhatsAppProvider }>();
   if (!connection) throw new RouterError(404, "WHATSAPP_NOT_CONNECTED", "Nenhum WhatsApp conectado.");
-  if (connection.provider === "meta") return disconnectMeta(request, env);
-  await destroyBaileysSession(env, connection.id);
+  if (connection.provider === "meta" && metaEnabled(env)) return disconnectMeta(request, env);
+  if (connection.provider === "baileys") await destroyBaileysSession(env, connection.id);
   await db.batch([
     db.prepare(
       `UPDATE whatsapp_connections SET status = 'disconnected', updated_at = unixepoch() * 1000
@@ -1594,6 +1599,7 @@ function bridgeConnection(value: Record<string, unknown>): string | null {
 /** Binding-only endpoint used by the Container for auth-independent state and events. */
 export async function handleBaileysInternalRequest(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+  if (!bridgeAuthorized(request, env)) return fail(401, "UNAUTHORIZED", "Token do bridge ausente ou inválido.");
   const db = database(env);
   if (url.pathname === "/sessions" && request.method === "GET") {
     const rows = await db.prepare(
@@ -1705,7 +1711,8 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
       storedKind = `${event.kind}:${status}`;
     } else {
       const status = validBridgeString(value.status, 20);
-      const displayPhone = validBridgeString(value.displayPhone, 32) ?? "";
+      const rawPhone = validBridgeString(value.displayPhone, 32) ?? "";
+      const displayPhone = /^55\d{10,11}$/.test(rawPhone) ? rawPhone : "";
       if (!status || !["pending", "connected", "reconnecting", "failed", "logged_out"].includes(status)) {
         throw new IntegrationInputError("INVALID_BAILEYS_CONNECTION", "O estado interno é inválido.");
       }
@@ -1762,6 +1769,9 @@ const PRIVATE_ROUTES = new Set([
 export async function handleIntegrationHttp(request: Request, env: Env): Promise<Response | null> {
   const path = routePath(new URL(request.url));
   if (path !== "/webhooks/meta" && path !== "/webhooks/asaas" && !PRIVATE_ROUTES.has(path)) return null;
+  if (!metaEnabled(env) && (path === "/webhooks/meta" || path.startsWith("/api/meta/"))) {
+    return fail(410, "META_DISABLED", "A integração Meta está temporariamente desativada.");
+  }
   try {
     if (path === "/webhooks/meta") return await metaWebhook(request, env);
     if (path === "/webhooks/asaas") return await asaasWebhook(request, env);

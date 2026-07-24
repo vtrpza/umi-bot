@@ -1,6 +1,14 @@
 import { BufferJSON, initAuthCreds, proto } from "baileys";
 
 const INTERNAL = "http://umi.internal";
+const TOKEN = process.env.BAILEYS_BRIDGE_TOKEN?.trim() || "";
+
+/** Shared-secret auth on every umi.internal call (P1-1). */
+export async function internalFetch(path, init) {
+  const headers = new Headers(init?.headers);
+  if (TOKEN) headers.set("authorization", `Bearer ${TOKEN}`);
+  return fetch(`${INTERNAL}${path}`, { ...init, headers });
+}
 
 export function authObjectKey(connectionId, type, id = "") {
   const value = id ? `${type}:${id}` : type;
@@ -9,7 +17,7 @@ export function authObjectKey(connectionId, type, id = "") {
 
 async function request(connectionId, type, id, init) {
   const object = authObjectKey(connectionId, type, id).split("/", 2)[1];
-  const response = await fetch(`${INTERNAL}/auth/${connectionId}/${object}`, init);
+  const response = await internalFetch(`/auth/${connectionId}/${object}`, init);
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`auth_store_${response.status}`);
   return response;
@@ -29,7 +37,7 @@ async function write(connectionId, type, id, value) {
 }
 
 export async function clearAuthState(connectionId) {
-  const response = await fetch(`${INTERNAL}/auth/${connectionId}`, { method: "DELETE" });
+  const response = await internalFetch(`/auth/${connectionId}`, { method: "DELETE" });
   if (!response.ok) throw new Error(`auth_clear_${response.status}`);
 }
 

@@ -5,6 +5,7 @@ import { IntegrationInputError, isRecord, readBoundedJson } from "./integration-
 import { deleteWorkspaceMedia, prepareWorkspaceDeletion } from "./integration-router";
 import { isWithinCustomerServiceWindow } from "./meta";
 import {
+  metaEnabled,
   WhatsAppTransportError,
   sendWhatsAppTextTransport,
   type WhatsAppProvider,
@@ -470,6 +471,7 @@ async function adminOverview(db: Database, env: Env): Promise<Response> {
         (SELECT count(*) FROM workspaces) AS workspaces,
         (SELECT count(*) FROM workspaces WHERE status = 'active') AS active_workspaces,
         (SELECT count(*) FROM whatsapp_connections WHERE status = 'connected') AS connected_whatsapps,
+        (SELECT count(*) FROM whatsapp_connections WHERE status = 'connected' AND provider = 'baileys') AS connected_baileys,
         (SELECT coalesce(sum(ai_replies), 0) FROM usage_monthly WHERE month = ?1) AS ai_replies,
         (SELECT coalesce(sum(test_replies), 0) FROM usage_monthly WHERE month = ?1) AS test_replies,
         (SELECT coalesce(sum(meta_messages), 0) FROM usage_monthly WHERE month = ?1) AS meta_messages,
@@ -500,6 +502,7 @@ async function adminOverview(db: Database, env: Env): Promise<Response> {
       workspaces: totals?.workspaces ?? 0,
       activeWorkspaces: totals?.active_workspaces ?? 0,
       connectedWhatsapps: totals?.connected_whatsapps ?? 0,
+      connectedBaileys: totals?.connected_baileys ?? 0,
       responses: aiReplies + testReplies,
       aiReplies,
       testReplies,
@@ -1562,8 +1565,11 @@ async function sendHumanMessage(
      WHERE workspace_id = ?1 AND status = 'connected' LIMIT 1`,
   ).bind(context.workspace.id).first<{ id: string; provider: WhatsAppProvider; phone_number_id: string }>();
   if (!connection) throw new ApiError(409, "WHATSAPP_NOT_CONNECTED", "Conecte o WhatsApp antes de responder.");
-  if (connection.provider === "meta" && (!env.META_SYSTEM_USER_TOKEN?.trim() || !env.META_GRAPH_VERSION?.trim())) {
-    throw new AuthConfigurationError("As credenciais de envio da Meta não estão configuradas.");
+  if (connection.provider === "meta") {
+    if (!metaEnabled(env)) throw new ApiError(410, "META_DISABLED", "A integração Meta está temporariamente desativada.");
+    if (!env.META_SYSTEM_USER_TOKEN?.trim() || !env.META_GRAPH_VERSION?.trim()) {
+      throw new AuthConfigurationError("As credenciais de envio da Meta não estão configuradas.");
+    }
   }
 
   const messageId = `human:${idempotencyKey}`;

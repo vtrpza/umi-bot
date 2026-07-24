@@ -3,7 +3,10 @@ import makeWASocket, {
   jidNormalizedUser,
 } from "baileys";
 import { createServer } from "node:http";
-import { clearAuthState, remoteAuthState } from "./auth.mjs";
+import { promises as fs } from "node:fs";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { clearAuthState, internalFetch, remoteAuthState } from "./auth.mjs";
 import { buildMessageContent, normalizeIncomingMessage, receiptStatus } from "./messages.mjs";
 import {
   canStartSession,
@@ -67,39 +70,128 @@ function disconnectCode(error) {
   return Number(error.output?.statusCode ?? error.data?.statusCode ?? error.statusCode ?? 0);
 }
 
-async function postEvent(value, file = null) {
+// ponytail: in-memory last-good WA web version. Survives transient CDN hiccups
+// across reconnects within one container lifecycle. Cross-restart persistence
+// (R2 via a /wa-version Worker endpoint) deferred — cold boot + CDN down at the
+// same instant is rare and the reconnect loop retries anyway.
+let cachedWaVersion = null;
+
+async function resolveWaVersion() {
+  try {
+    const latest = await fetchLatestWaWebVersion();
+    if (latest.version) {
+      cachedWaVersion = latest.version;
+      if (!latest.isLatest) {
+        console.warn(JSON.stringify({ event: "baileys_web_version_not_latest", version: latest.version.join(".") }));
+      }
+      return latest.version;
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: "baileys_web_version_fetch_failed", name: error?.name || "unknown" }));
+  }
+  if (cachedWaVersion) {
+    console.warn(JSON.stringify({ event: "baileys_web_version_cached", version: cachedWaVersion.join(".") }));
+    return cachedWaVersion;
+  }
+  throw new Error("WA_WEB_VERSION_UNAVAILABLE");
+}
+
+// Durable event spool: every inbound event is written to disk before the first
+// delivery attempt, deleted only on ack. Protects against transient Worker
+// unavailability (deploys, cold starts) that outlasts the 48s in-memory retry.
+// A background timer re-flushes stranded entries; boot replays them.
+const SPOOL_DIR = join(process.env.TMPDIR || "/tmp", "baileys-spool");
+
+function spoolPath(id) {
+  return join(SPOOL_DIR, `${id}.json`);
+}
+
+async function spoolWrite(value, file) {
+  await fs.mkdir(SPOOL_DIR, { recursive: true });
+  const id = randomUUID();
+  await fs.writeFile(spoolPath(id), JSON.stringify({
+    value,
+    file: file ? Buffer.from(file).toString("base64") : null,
+  }));
+  return id;
+}
+
+async function spoolDelete(id) {
+  try { await fs.unlink(spoolPath(id)); } catch { /* already acked/cleared */ }
+}
+
+async function spoolIds() {
+  try {
+    const names = await fs.readdir(SPOOL_DIR);
+    return names.filter((n) => n.endsWith(".json")).map((n) => n.slice(0, -5));
+  } catch {
+    return [];
+  }
+}
+
+async function spoolRead(id) {
+  try {
+    const payload = JSON.parse(await fs.readFile(spoolPath(id), "utf8"));
+    const file = payload.file ? Buffer.from(payload.file, "base64") : null;
+    return { value: payload.value, file };
+  } catch {
+    return null;
+  }
+}
+
+function eventInit(value, file) {
+  if (!file) {
+    return {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(value),
+    };
+  }
+  const form = new FormData();
+  form.set("metadata", JSON.stringify(value));
+  form.set("file", new Blob([file], { type: value.mimeType }), value.messageType);
+  return { method: "POST", body: form };
+}
+
+async function deliverEvent(spoolId, value, file) {
   let lastError;
   for (const delay of [0, 1, 2, 5, 10, 30]) {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay * 1_000));
     try {
-      const init = file
-        ? (() => {
-            const form = new FormData();
-            form.set("metadata", JSON.stringify(value));
-            form.set("file", new Blob([file], { type: value.mimeType }), value.messageType);
-            return { method: "POST", body: form };
-          })()
-        : {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(value),
-          };
-      const response = await fetch("http://umi.internal/events", init);
-      if (response.ok) return;
+      const response = await internalFetch("/events", eventInit(value, file));
+      if (response.ok) {
+        await spoolDelete(spoolId);
+        return true;
+      }
       lastError = new Error(`internal_event_${response.status}`);
     } catch (error) {
       lastError = error;
     }
   }
-  console.error(JSON.stringify({ event: "baileys_event_delivery_failed", name: lastError?.name || "unknown" }));
+  console.error(JSON.stringify({ event: "baileys_event_delivery_failed", name: lastError?.name || "unknown", spooled: true }));
+  return false;
+}
+
+async function postEvent(value, file = null) {
+  const spoolId = await spoolWrite(value, file);
+  await deliverEvent(spoolId, value, file);
+}
+
+// Re-flush events stranded past the 48s retry window (Worker was unreachable).
+async function flushSpool() {
+  const ids = await spoolIds();
+  if (!ids.length) return;
+  for (const id of ids) {
+    const entry = await spoolRead(id);
+    if (entry) await deliverEvent(id, entry.value, entry.file);
+  }
 }
 
 async function connect(entry) {
   if (entry.stopping) return;
   entry.timer = null;
-  const latest = await fetchLatestWaWebVersion();
-  if (!latest.isLatest) throw new Error("WA_WEB_VERSION_UNAVAILABLE", { cause: latest.error });
-  console.info(JSON.stringify({ event: "baileys_web_version", connectionId: entry.id, version: latest.version.join(".") }));
+  const version = await resolveWaVersion();
+  console.info(JSON.stringify({ event: "baileys_web_version", connectionId: entry.id, version: version.join(".") }));
   const auth = await remoteAuthState(entry.id);
   entry.auth = auth;
   const socket = makeWASocket({
@@ -110,12 +202,16 @@ async function connect(entry) {
     printQRInTerminal: false,
     qrTimeout: PAIRING_QR_TIMEOUT_MS,
     syncFullHistory: false,
-    version: latest.version,
+    version,
   });
   entry.socket = socket;
-  socket.ev.on("creds.update", auth.saveCreds);
+  socket.ev.on("creds.update", (update) => {
+    if (entry.stopping) return;
+    return auth.saveCreds(update);
+  });
   socket.ev.on("connection.update", async (update) => {
     if (entry.socket !== socket || entry.stopping) return;
+    entry.lastEventAt = Date.now();
     if (update.qr) {
       entry.status = "pending";
       entry.qr = await qrDataUrl(update.qr);
@@ -154,9 +250,11 @@ async function connect(entry) {
   });
   socket.ev.on("messages.upsert", ({ messages, type }) => {
     if (type !== "notify") return;
+    entry.lastEventAt = Date.now();
     for (const message of messages) void handleIncoming(entry, socket, message);
   });
   socket.ev.on("messages.update", (updates) => {
+    entry.lastEventAt = Date.now();
     for (const item of updates) {
       const status = receiptStatus(item.update.status);
       if (!status || !item.key.fromMe || !item.key.id) continue;
@@ -224,6 +322,7 @@ async function startSession(id, fresh = false) {
     socket: null,
     auth: null,
     stopping: false,
+    lastEventAt: Date.now(),
   };
   sessions.set(id, entry);
   try {
@@ -335,12 +434,34 @@ async function requestPairingCode(entry, request) {
   }
 }
 
+// Force-reconnect a silently hung socket (no close event, no traffic) without
+// clearing auth — used by the DO heartbeat (P0-5).
+async function restartSession(entry) {
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.socket?.end(undefined);
+  entry.socket?.signalRepository.close?.();
+  entry.socket = null;
+  entry.status = "reconnecting";
+  entry.error = null;
+  entry.lastEventAt = Date.now();
+  await connect(entry);
+  return entry;
+}
+
 async function route(request) {
   const url = new URL(request.url);
   if (url.pathname === "/health" && request.method === "GET") {
-    return Response.json({ ok: true, sessions: sessions.size });
+    const now = Date.now();
+    return Response.json({
+      ok: true,
+      sessions: [...sessions.values()].map((e) => ({
+        id: e.id,
+        status: e.status,
+        silentSeconds: Math.round((now - (e.lastEventAt || now)) / 1000),
+      })),
+    });
   }
-  const match = url.pathname.match(/^\/sessions\/([0-9a-f-]{36})(?:\/(start|messages|pair))?$/i);
+  const match = url.pathname.match(/^\/sessions\/([0-9a-f-]{36})(?:\/(start|messages|pair|restart))?$/i);
   if (!match) return Response.json({ code: "NOT_FOUND" }, { status: 404 });
   const [, id, action] = match;
   if (action === "start" && request.method === "POST") {
@@ -350,6 +471,9 @@ async function route(request) {
   if (!entry) return Response.json({ code: "WHATSAPP_SESSION_NOT_FOUND" }, { status: 404 });
   if (action === "pair" && request.method === "POST") {
     return Response.json(await requestPairingCode(entry, request));
+  }
+  if (action === "restart" && request.method === "POST") {
+    return Response.json(publicState(await restartSession(entry)));
   }
   if (!action && request.method === "GET") return Response.json(publicState(entry));
   if (!action && request.method === "DELETE") {
@@ -386,10 +510,14 @@ const server = createServer(async (incoming, response) => {
   }
 });
 
+// Background re-flush of stranded spool entries every 60s.
+setInterval(() => { flushSpool().catch(noop); }, 60_000).unref();
+
 server.listen(PORT, "0.0.0.0", async () => {
   console.info(JSON.stringify({ event: "baileys_bridge_started", port: PORT }));
+  await flushSpool().catch(noop);
   try {
-    const response = await fetch("http://umi.internal/sessions");
+    const response = await internalFetch("/sessions");
     if (!response.ok) throw new Error(`session_restore_${response.status}`);
     const { sessions: ids } = await response.json();
     for (const id of sessionsToRestore(ids)) {

@@ -21,7 +21,7 @@ test("automatic and human replies share provider dispatch", () => {
   assert.match(api, /SELECT id, provider, phone_number_id FROM whatsapp_connections/);
   assert.match(transport, /connection\.provider === "meta"/);
   assert.match(transport, /containerFetch/);
-  assert.doesNotMatch(transport, /AbortSignal/);
+  assert.match(transport, /AbortSignal\.timeout/);
 });
 
 test("generic connection routes preserve legacy Meta endpoints", () => {
@@ -36,6 +36,16 @@ test("generic connection routes preserve legacy Meta endpoints", () => {
   assert.match(page, /cache: "no-store"/);
 });
 
+test("Meta Cloud API is dormant until second notice (WHATSAPP_PROVIDER=meta)", () => {
+  assert.match(transport, /export function metaEnabled\(env: Env\): boolean/);
+  assert.match(transport, /env\.WHATSAPP_PROVIDER\?\.trim\(\) === "meta"/);
+  assert.match(transport, /if \(!metaEnabled\(input\.env\)\) throw new WhatsAppTransportError\("rejected", 410\)/);
+  assert.match(router, /newConnectionProvider\(env: Env\): WhatsAppProvider/);
+  assert.match(router, /\|\| "baileys"/);
+  assert.match(router, /META_DISABLED/);
+  assert.match(router, /path === "\/webhooks\/meta" \|\| path\.startsWith\("\/api\/meta\/"\)/);
+});
+
 test("unknown bridge outcome preserves the pending connection for reconciliation", () => {
   assert.match(router, /const rejected = error instanceof WhatsAppTransportError\s+&& \(error\.outcome === "rejected" \|\| error\.status === 503\);/);
   assert.match(router, /if \(rejected\) \{\s+await db\.prepare\(\s+"DELETE FROM whatsapp_connections/);
@@ -45,6 +55,7 @@ test("unknown bridge outcome preserves the pending connection for reconciliation
 test("container is singleton basic and auth stays behind the outbound binding", () => {
   assert.match(config, /instance_type: "basic"/);
   assert.match(config, /max_instances: 1/);
+  assert.match(config, /max_concurrency: 10/);
   assert.match(container, /static outboundByHost = \{ "umi\.internal": outbound \}/);
   assert.match(container, /status IN \('pending', 'connected'\)/);
   assert.match(bridge, /const sessions = new Map\(\)/);

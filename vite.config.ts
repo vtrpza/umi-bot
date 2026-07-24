@@ -57,7 +57,7 @@ const localBindingConfig = {
       queue: "umi-events",
       max_batch_size: 5,
       max_batch_timeout: 2,
-      max_concurrency: 1,
+      max_concurrency: 10,
       max_retries: 3,
       dead_letter_queue: "umi-events-dlq",
     }],

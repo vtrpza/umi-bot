@@ -23,6 +23,7 @@ interface Env {
   META_GRAPH_VERSION?: string;
   WHATSAPP_PROVIDER?: "meta" | "baileys";
   BAILEYS_AUTH_ENCRYPTION_KEY?: string;
+  BAILEYS_BRIDGE_TOKEN?: string;
   ASAAS_API_KEY?: string;
   ASAAS_WEBHOOK_TOKEN?: string;
   ASAAS_API_URL?: string;
@@ -54,6 +55,7 @@ declare namespace Cloudflare {
     META_GRAPH_VERSION?: string;
     WHATSAPP_PROVIDER?: "meta" | "baileys";
     BAILEYS_AUTH_ENCRYPTION_KEY?: string;
+    BAILEYS_BRIDGE_TOKEN?: string;
     ASAAS_API_KEY?: string;
     ASAAS_WEBHOOK_TOKEN?: string;
     ASAAS_API_URL?: string;

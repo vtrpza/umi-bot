@@ -14,6 +14,7 @@ META_VERIFY_TOKEN=replace-with-a-random-webhook-verify-token
 META_GRAPH_VERSION=v26.0
 WHATSAPP_PROVIDER=baileys
 BAILEYS_AUTH_ENCRYPTION_KEY=replace-with-base64-encoded-32-byte-key
+BAILEYS_BRIDGE_TOKEN=replace-with-a-long-random-value
 ASAAS_API_URL=https://api-sandbox.asaas.com/v3
 ASAAS_API_KEY=replace-with-your-asaas-sandbox-key
 ASAAS_WEBHOOK_TOKEN=replace-with-a-random-webhook-token

@@ -63,6 +63,9 @@ async function migratedDatabase() {
     "0005_chunky_nightshade.sql",
     "0006_productive_queen_noir.sql",
     "0007_wakeful_stark_industries.sql",
+    "0008_cloudy_captain_universe.sql",
+    "0009_abnormal_scarlet_witch.sql",
+    "0010_rainy_cannonball.sql",
   ]) {
     const migration = await readFile(new URL(`../drizzle/${name}`, import.meta.url), "utf8");
     sqlite.exec(migration.replaceAll("--> statement-breakpoint", ""));
