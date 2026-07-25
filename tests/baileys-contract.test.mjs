@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const root = new URL("../", import.meta.url);
-const [router, api, transport, container, page, config, bridge] = await Promise.all([
+const [router, api, transport, container, page, config, bridge, realtime, worker] = await Promise.all([
   readFile(new URL("worker/integration-router.ts", root), "utf8"),
   readFile(new URL("worker/api.ts", root), "utf8"),
   readFile(new URL("worker/whatsapp.ts", root), "utf8"),
@@ -11,6 +11,8 @@ const [router, api, transport, container, page, config, bridge] = await Promise.
   readFile(new URL("app/page.tsx", root), "utf8"),
   readFile(new URL("vite.config.ts", root), "utf8"),
   readFile(new URL("bridge/src/server.mjs", root), "utf8"),
+  readFile(new URL("worker/realtime.ts", root), "utf8"),
+  readFile(new URL("worker/index.ts", root), "utf8"),
 ]);
 
 test("automatic and human replies share provider dispatch", () => {
@@ -84,4 +86,15 @@ test("pairing code offers a QR-free path validated to Brazilian numbers", () => 
   assert.match(page, /pairingMode/);
   assert.match(page, /startAndPair/);
   assert.match(page, /api\/whatsapp\/connect\/pair/);
+});
+
+test("workspace realtime stays authenticated and D1 remains the snapshot source", () => {
+  assert.match(config, /WORKSPACE_REALTIME/);
+  assert.match(realtime, /acceptWebSocket\(server\)/);
+  assert.match(realtime, /ctx\.getWebSockets\(\)/);
+  assert.match(realtime, /type RealtimeResource = "account" \| "connection" \| "conversations" \| "messages"/);
+  assert.match(worker, /request\.headers\.get\("origin"\) !== configuredOrigin/);
+  assert.match(worker, /WORKSPACE_REALTIME\.idFromName\(workspace\.id\)/);
+  assert.match(page, /new WebSocket\(`\$\{protocol\}/);
+  assert.match(page, /setInterval\(\(\) => void sync\(resources\), 15_000\)/);
 });

@@ -11,6 +11,7 @@ import type { IntegrationEvent } from "./integration-events";
 
 export { ContainerProxy } from "@cloudflare/containers";
 export { BaileysBridgeContainer } from "./baileys-container";
+export { WorkspaceRealtime } from "./realtime";
 
 function jsonError(status: number, code: string, message: string): Response {
   return Response.json({ error: message, code }, { status });
@@ -38,6 +39,27 @@ function isPrivateAppPath(path: string): boolean {
 
 function isAdminAppPath(path: string): boolean {
   return path === "/app/admin" || path.startsWith("/app/admin/");
+}
+
+async function realtimeUpgrade(request: Request, env: Env): Promise<Response> {
+  if (request.method !== "GET") return jsonError(405, "METHOD_NOT_ALLOWED", "Use GET para abrir o canal ao vivo.");
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    return jsonError(426, "WEBSOCKET_REQUIRED", "O canal ao vivo precisa de uma conexão WebSocket.");
+  }
+  if (request.headers.get("origin") !== configuredOrigin(request, env)) {
+    return jsonError(403, "ORIGIN_REJECTED", "Origem não autorizada.");
+  }
+  const session = await getUmiSession(request, env);
+  if (!session) return jsonError(401, "UNAUTHORIZED", "Entre na sua conta para continuar.");
+  if (!env.DB || !env.WORKSPACE_REALTIME) return jsonError(503, "REALTIME_UNAVAILABLE", "O canal ao vivo não está disponível.");
+  const workspace = await env.DB.prepare(
+    "SELECT id FROM workspaces WHERE owner_id = ?1 LIMIT 1",
+  ).bind(session.userId).first<{ id: string }>();
+  if (!workspace) return jsonError(404, "WORKSPACE_NOT_FOUND", "A conta não possui um workspace ativo.");
+  const id = env.WORKSPACE_REALTIME.idFromName(workspace.id);
+  const headers = new Headers(request.headers);
+  headers.delete("cookie");
+  return env.WORKSPACE_REALTIME.get(id).fetch(new Request(request, { headers }));
 }
 
 async function isOnboarded(env: Env, userId: string): Promise<boolean> {
@@ -81,6 +103,11 @@ async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise
 
     const integrationResponse = await handleIntegrationHttp(request, env);
     if (integrationResponse) return secureResponse(integrationResponse, request, env);
+
+    if (url.pathname === "/api/realtime") {
+      const response = await realtimeUpgrade(request, env);
+      return response.status === 101 ? response : secureResponse(response, request, env);
+    }
 
     const privateResponse = await handlePrivateApi(request, env);
     if (privateResponse) return secureResponse(privateResponse, request, env);

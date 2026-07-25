@@ -24,9 +24,15 @@ const localBindingConfig = {
     WHATSAPP_PROVIDER: "baileys",
   },
   durable_objects: {
-    bindings: [{ name: "BAILEYS_BRIDGE", class_name: "BaileysBridgeContainer" }],
+    bindings: [
+      { name: "BAILEYS_BRIDGE", class_name: "BaileysBridgeContainer" },
+      { name: "WORKSPACE_REALTIME", class_name: "WorkspaceRealtime" },
+    ],
   },
-  migrations: [{ tag: "baileys-bridge-v1", new_sqlite_classes: ["BaileysBridgeContainer"] }],
+  migrations: [
+    { tag: "baileys-bridge-v1", new_sqlite_classes: ["BaileysBridgeContainer"] },
+    { tag: "workspace-realtime-v1", new_sqlite_classes: ["WorkspaceRealtime"] },
+  ],
   containers: [{
     name: "umi-baileys-bridge",
     class_name: "BaileysBridgeContainer",

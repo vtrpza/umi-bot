@@ -6,6 +6,7 @@ interface Env {
   MEDIA?: R2Bucket;
   EVENT_QUEUE?: Queue<unknown>;
   BAILEYS_BRIDGE?: DurableObjectNamespace;
+  WORKSPACE_REALTIME?: DurableObjectNamespace;
   APP_BASE_URL?: string;
   ENVIRONMENT?: "development" | "staging" | "production";
   OPENAI_API_KEY?: string;
@@ -38,6 +39,7 @@ declare namespace Cloudflare {
     MEDIA?: R2Bucket;
     EVENT_QUEUE?: Queue<unknown>;
     BAILEYS_BRIDGE?: DurableObjectNamespace;
+    WORKSPACE_REALTIME?: DurableObjectNamespace;
     APP_BASE_URL?: string;
     ENVIRONMENT?: "development" | "staging" | "production";
     OPENAI_API_KEY?: string;

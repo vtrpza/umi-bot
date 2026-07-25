@@ -8,6 +8,9 @@ import { Skeleton } from "./_components/skeleton";
 
 type View = "landing" | "dashboard" | "wizard" | "inbox" | "settings" | "admin";
 type Role = "assistant" | "user";
+type AgentStatus = "draft" | "active" | "paused";
+type LiveState = "syncing" | "live" | "reconnecting" | "offline";
+type LiveResource = "account" | "connection" | "conversations" | "messages";
 
 type Message = {
   role: Role;
@@ -49,10 +52,15 @@ type Conversation = {
   id: string;
   contactName: string | null;
   lastMessage: string | null;
+  lastMessageType?: ConversationMessage["type"];
   lastMessageAt?: number | null;
+  lastInboundAt?: number | null;
+  windowExpiresAt?: number | null;
   updatedAt?: number | null;
   mode: "bot" | "human" | "closed";
   optedOutAt?: number | null;
+  qualificationStage?: string | null;
+  summary?: string | null;
 };
 
 type ConversationMessage = {
@@ -403,6 +411,9 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
   const [whatsappMethod, setWhatsappMethod] = useState<"qr" | "embedded_signup" | null>(null);
   const [whatsappQr, setWhatsappQr] = useState<string | null>(null);
   const [whatsappError, setWhatsappError] = useState("");
+  const [agentStatus, setAgentStatus] = useState<AgentStatus>("draft");
+  const [liveState, setLiveState] = useState<LiveState>("syncing");
+  const [clockNow, setClockNow] = useState(0);
   const [pairingMode, setPairingMode] = useState<"qr" | "code">("qr");
   const [pairPhone, setPairPhone] = useState("");
   const [pairingCode, setPairingCode] = useState<string | null>(null);
@@ -423,6 +434,8 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
   const [inboxFilter, setInboxFilter] = useState<"all" | "bot" | "human" | "closed">("all");
   const threadAnchorRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  const selectedConversationRef = useRef<Conversation | null>(null);
+  const threadRequestRef = useRef(0);
   const [checkoutLoading, setCheckoutLoading] = useState("");
   const [checkoutError, setCheckoutError] = useState("");
   const [billingPeriod, setBillingPeriod] = useState<"monthly" | "annual">("monthly");
@@ -463,6 +476,14 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
   const nextAction = ["Conte sobre seu negócio", "Adicione uma fonte ou produto", "Revise a qualificação", "Teste uma conversa", "Conecte o WhatsApp"][nextStep];
   const aiUsageRatio = aiUsage?.limit ? aiUsage.used / aiUsage.limit : 0;
   const aiUsageState = aiUsageRatio >= 1 ? "paused" : aiUsageRatio >= 0.8 ? "warning" : "normal";
+  const liveStateLabel = liveState === "live"
+    ? "Ao vivo"
+    : liveState === "syncing"
+      ? "Sincronizando"
+      : liveState === "reconnecting"
+        ? "Reconectando"
+        : "Sem sinal";
+  const liveStateTone = liveState === "live" ? "live" : liveState === "offline" ? "offline" : "waiting";
 
   const conversationCounts = useMemo(() => ({
     all: conversations.length,
@@ -482,11 +503,19 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
   }, [conversations, inboxSearch, inboxFilter]);
 
   useEffect(() => {
+    selectedConversationRef.current = selectedConversation;
+  }, [selectedConversation]);
+
+  useEffect(() => {
+    const tick = () => setClockNow(Date.now());
+    tick();
+    const interval = window.setInterval(tick, 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
     if (!selectedConversation) return;
     threadAnchorRef.current?.scrollIntoView({ block: "end" });
-    if (selectedConversation.mode === "human" && !selectedConversation.optedOutAt) {
-      window.requestAnimationFrame(() => composerRef.current?.focus());
-    }
   }, [selectedConversation, conversationMessages.length]);
 
   useEffect(() => {
@@ -498,7 +527,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
         return null;
       }
       if (!meResponse.ok) throw new Error(await responseError(meResponse));
-      const me = (await meResponse.json()) as { user: { isSuper: boolean }; access: { tier: "super" | "customer"; unlimited: boolean }; agent: { name: string; companyName: string; businessDescription: string; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null }; whatsapp: { status?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } } };
+       const me = (await meResponse.json()) as { user: { isSuper: boolean }; access: { tier: "super" | "customer"; unlimited: boolean }; agent: { name: string; companyName: string; businessDescription: string; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null; status?: AgentStatus }; whatsapp: { status?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } } };
       const [knowledgeResponse, catalogResponse] = await Promise.all([
         fetch("/api/agent/knowledge", { signal: controller.signal, credentials: "include" }),
         fetch("/api/catalog", { signal: controller.signal, credentials: "include" }),
@@ -515,9 +544,10 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
       const { knowledge, catalog } = payload;
       setDraft({ name: agent.name, company: agent.companyName, objective: agent.businessDescription, tone: agent.tone, instructions: agent.instructions, privacyUrl: agent.privacyUrl ?? "" });
       setQualificationQuestions(agent.qualificationQuestions.length ? agent.qualificationQuestions.slice(0, 3) : ["", "", ""]);
-      setSources(knowledge.files.map((file) => ({ id: file.id, fileId: file.fileId, name: file.name, status: file.status === "ready" ? "ready" : file.status === "failed" ? "error" : "indexing" })));
-      setProducts(catalog.products ?? []);
-      setWhatsappState(payload.me.whatsapp?.status === "connected" ? "connected" : "idle");
+       setSources(knowledge.files.map((file) => ({ id: file.id, fileId: file.fileId, name: file.name, status: file.status === "ready" ? "ready" : file.status === "failed" ? "error" : "indexing" })));
+       setProducts(catalog.products ?? []);
+       setWhatsappState(payload.me.whatsapp?.status === "connected" ? "connected" : "idle");
+       setAgentStatus(payload.me.agent.status ?? "draft");
       setCurrentPlan(payload.me.workspace.planCode ?? "trial");
       setIsSuper(payload.me.user.isSuper && payload.me.access.tier === "super" && payload.me.access.unlimited);
       setAiUsage({
@@ -616,12 +646,12 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
   }, [view, accountLoaded, isSuper, adminVersion]);
 
   useEffect(() => {
-    if (view !== "inbox") return;
+    if (!accountLoaded) return;
     const controller = new AbortController();
     Promise.resolve().then(() => {
-      setInboxLoading(true);
-      setInboxError("");
-      return fetch("/api/conversations", { signal: controller.signal });
+       if (view === "inbox") setInboxLoading(true);
+       setInboxError("");
+       return fetch("/api/conversations", { signal: controller.signal });
     })
       .then(async (response) => {
         if (!response.ok) throw new Error(await responseError(response));
@@ -632,9 +662,190 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
         if (error instanceof DOMException && error.name === "AbortError") return;
         setInboxError(error instanceof Error ? error.message : "Não foi possível carregar as conversas.");
       })
-      .finally(() => setInboxLoading(false));
+       .finally(() => {
+         if (!controller.signal.aborted) setInboxLoading(false);
+       });
     return () => controller.abort();
-  }, [view, inboxVersion]);
+  }, [view, inboxVersion, accountLoaded]);
+
+  useEffect(() => {
+    if (initialView === "landing" || !accountLoaded) return;
+    let stopped = false;
+    let socket: WebSocket | null = null;
+    let retryTimer = 0;
+    let retryAttempt = 0;
+    let syncing = false;
+    const pending = new Set<LiveResource>();
+    const resources: LiveResource[] = ["account", "connection", "conversations", "messages"];
+
+    const refreshAccount = async () => {
+      const response = await fetch("/api/me", { credentials: "include", cache: "no-store" });
+      if (response.status === 401) {
+        window.location.assign("/login");
+        throw new Error("session_expired");
+      }
+      if (!response.ok) throw new Error(await responseError(response));
+      const payload = (await response.json()) as {
+        user: { isSuper: boolean };
+        access: { tier: "super" | "customer"; unlimited: boolean };
+        agent?: { status?: AgentStatus };
+        whatsapp?: { status?: string } | null;
+        workspace?: { planCode?: string };
+        usage?: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } };
+      };
+      setAgentStatus(payload.agent?.status ?? "draft");
+      setWhatsappState(payload.whatsapp?.status === "connected" ? "connected" : "idle");
+      setCurrentPlan(payload.workspace?.planCode ?? "trial");
+      setIsSuper(payload.user.isSuper && payload.access.tier === "super" && payload.access.unlimited);
+      if (payload.usage) {
+        setAiUsage({
+          used: Math.max(0, Math.trunc(payload.usage.usedReplies ?? payload.usage.aiReplies + payload.usage.testReplies)),
+          limit: payload.usage.limits.aiReplies === null ? null : Math.max(1, Math.trunc(payload.usage.limits.aiReplies)),
+        });
+      }
+    };
+
+    const refreshConnection = async () => {
+      const response = await fetch("/api/whatsapp/connect/status", { credentials: "include", cache: "no-store" });
+      if (response.status === 401) {
+        window.location.assign("/login");
+        throw new Error("session_expired");
+      }
+      if (!response.ok) throw new Error(await responseError(response));
+      const status = (await response.json()) as { status?: string; connected?: boolean; qr?: string | null; pairingCode?: string | null };
+      setWhatsappQr(status.qr ?? null);
+      setPairingCode(status.pairingCode ?? null);
+      if (status.connected || status.status === "connected") setWhatsappState("connected");
+      else if (status.status === "reconnecting") setWhatsappState("reconnecting");
+      else if (status.qr) setWhatsappState("qr");
+      else if (status.status === "failed" || status.status === "error") setWhatsappState("error");
+      else setWhatsappState("idle");
+    };
+
+    const refreshConversations = async () => {
+      const response = await fetch("/api/conversations?limit=100", { credentials: "include", cache: "no-store" });
+      if (response.status === 401) {
+        window.location.assign("/login");
+        throw new Error("session_expired");
+      }
+      if (!response.ok) throw new Error(await responseError(response));
+      const payload = (await response.json()) as { conversations?: Conversation[] };
+      const next = payload.conversations ?? [];
+      setConversations(next);
+      const selectedId = selectedConversationRef.current?.id;
+      if (selectedId) {
+        const current = next.find((conversation) => conversation.id === selectedId);
+        if (current) setSelectedConversation(current);
+      }
+    };
+
+    const refreshMessages = async () => {
+      const selected = selectedConversationRef.current;
+      if (!selected) return;
+      const response = await fetch(`/api/conversations/${encodeURIComponent(selected.id)}/messages`, { credentials: "include", cache: "no-store" });
+      if (response.status === 401) {
+        window.location.assign("/login");
+        throw new Error("session_expired");
+      }
+      if (!response.ok) throw new Error(await responseError(response));
+      const payload = (await response.json()) as { conversation?: Conversation; messages?: ConversationMessage[] };
+      if (selectedConversationRef.current?.id !== selected.id) return;
+      if (payload.conversation) setSelectedConversation((current) => current?.id === selected.id ? { ...current, ...payload.conversation } : current);
+      setConversationMessages(payload.messages ?? []);
+    };
+
+    const sync = async (nextResources: LiveResource[]) => {
+      nextResources.forEach((resource) => pending.add(resource));
+      if (syncing) return;
+      syncing = true;
+      setLiveState("syncing");
+      try {
+        while (pending.size) {
+          const current = new Set(pending);
+          pending.clear();
+          if (current.has("account")) await refreshAccount();
+          if (current.has("connection")) await refreshConnection();
+          if (current.has("conversations")) await refreshConversations();
+          if (current.has("messages")) await refreshMessages();
+        }
+        if (!stopped) setLiveState("live");
+      } catch (error) {
+        if (!stopped && !(error instanceof Error && error.message === "session_expired")) setLiveState("offline");
+      } finally {
+        syncing = false;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (stopped || retryTimer) return;
+      const delay = Math.min(30_000, 1_000 * (2 ** Math.min(retryAttempt, 5))) + Math.round(Math.random() * 500);
+      retryAttempt += 1;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = 0;
+        connect();
+      }, delay);
+    };
+
+    const connect = () => {
+      if (stopped || socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) return;
+      setLiveState("reconnecting");
+      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(`${protocol}//${window.location.host}/api/realtime`);
+      socket.addEventListener("open", () => {
+        retryAttempt = 0;
+        setLiveState("live");
+        void sync(resources);
+      });
+      socket.addEventListener("message", (event) => {
+        try {
+          const payload = JSON.parse(String(event.data)) as { type?: string; resources?: LiveResource[] };
+          const changed = payload.type === "invalidate" && Array.isArray(payload.resources)
+            ? payload.resources.filter((resource): resource is LiveResource => resources.includes(resource))
+            : resources;
+          void sync(changed.length ? changed : resources);
+        } catch {
+          void sync(resources);
+        }
+      });
+      socket.addEventListener("close", () => {
+        socket = null;
+        if (!stopped) {
+          setLiveState("reconnecting");
+          scheduleReconnect();
+        }
+      });
+      socket.addEventListener("error", () => setLiveState("offline"));
+    };
+
+    const onOnline = () => {
+      retryAttempt = 0;
+      connect();
+      void sync(resources);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        connect();
+        void sync(resources);
+      }
+    };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibility);
+    const watchdog = window.setInterval(() => void sync(resources), 15_000);
+    const heartbeat = window.setInterval(() => {
+      if (socket?.readyState === WebSocket.OPEN) socket.send("ping");
+    }, 25_000);
+    connect();
+    void sync(resources);
+    return () => {
+      stopped = true;
+      window.clearInterval(watchdog);
+      window.clearInterval(heartbeat);
+      window.clearTimeout(retryTimer);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibility);
+      socket?.close(1000, "page_closed");
+    };
+  }, [initialView, accountLoaded]);
 
   function openDashboard() {
     setView("dashboard");
@@ -937,22 +1148,24 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
   }
 
   async function openConversation(conversation: Conversation) {
+    const requestId = ++threadRequestRef.current;
     humanReplyKey.current = null;
     setSelectedConversation(conversation);
+    setConversationMessages([]);
+    setHumanReply("");
     setThreadLoading(true);
     setThreadError("");
     try {
       const response = await fetch(`/api/conversations/${encodeURIComponent(conversation.id)}/messages`, { credentials: "include" });
       if (!response.ok) throw new Error(await responseError(response));
-      const payload = (await response.json()) as { conversation?: { mode?: Conversation["mode"]; optedOutAt?: number | null }; messages?: ConversationMessage[] };
-      if (payload.conversation?.mode) {
-        setSelectedConversation({ ...conversation, mode: payload.conversation.mode, optedOutAt: payload.conversation.optedOutAt ?? null });
-      }
+      const payload = (await response.json()) as { conversation?: Partial<Conversation>; messages?: ConversationMessage[] };
+      if (requestId !== threadRequestRef.current) return;
+      if (payload.conversation) setSelectedConversation({ ...conversation, ...payload.conversation, id: conversation.id });
       setConversationMessages(payload.messages ?? []);
     } catch (error) {
-      setThreadError(error instanceof Error ? error.message : "Não foi possível abrir a conversa.");
+      if (requestId === threadRequestRef.current) setThreadError(error instanceof Error ? error.message : "Não foi possível abrir a conversa.");
     } finally {
-      setThreadLoading(false);
+      if (requestId === threadRequestRef.current) setThreadLoading(false);
     }
   }
 
@@ -998,6 +1211,9 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
       setConversationMessages((current) => current.some((message) => message.id === payload.message.id)
         ? current.map((message) => message.id === payload.message.id ? payload.message : message)
         : [...current, payload.message]);
+      setConversations((current) => current.map((conversation) => conversation.id === selectedConversation.id
+        ? { ...conversation, lastMessage: text, lastMessageType: "text", lastMessageAt: payload.message.createdAt, updatedAt: payload.message.createdAt }
+        : conversation));
       humanReplyKey.current = null;
       setHumanReply("");
       if (composerRef.current) composerRef.current.style.height = "auto";
@@ -1028,7 +1244,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
     }
   }
 
-  async function saveAgent(status: "draft" | "active" = "draft") {
+  async function saveAgent(status: AgentStatus = agentStatus) {
     if (!identityReady) {
       const message = "Preencha nome, negócio e objetivo antes de salvar.";
       setAgentError(message);
@@ -1053,6 +1269,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
         }),
       });
       if (!response.ok) throw new Error(await responseError(response));
+      setAgentStatus(status);
       toast.success(status === "active" ? "Agente ativado e salvo." : "Rascunho salvo.");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Não foi possível salvar seu agente.";
@@ -1261,34 +1478,40 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
 
   const appSidebar = (
     <aside className="sidebar">
-      <button className="brand-button" type="button" onClick={() => window.location.assign("/")}>
-        <Brand />
-      </button>
+      <div className="sidebar-brand-row">
+        <button className="brand-button" type="button" onClick={() => window.location.assign("/")}>
+          <Brand />
+        </button>
+        <span className="sidebar-overline">painel</span>
+      </div>
       <nav className="side-nav" aria-label="Navegação do produto">
         <button className={`side-link ${view === "dashboard" ? "side-link-active" : ""}`} type="button" onClick={openDashboard}>
-          <span aria-hidden="true">⌂</span> Visão geral
+          <span aria-hidden="true">◒</span> Visão geral
         </button>
         <button className={`side-link ${view === "inbox" ? "side-link-active" : ""}`} type="button" onClick={() => setView("inbox")}>
-          <span aria-hidden="true">▣</span> Conversas
+          <span aria-hidden="true">◌</span> Conversas {conversationCounts.human ? <b>{conversationCounts.human}</b> : null}
         </button>
         <button className={`side-link ${view === "wizard" ? "side-link-active" : ""}`} type="button" onClick={() => window.location.assign("/app/agente")}>
-          <span aria-hidden="true">◎</span> Meu agente
+          <span aria-hidden="true">✳</span> Meu agente
         </button>
         <button className={`side-link ${view === "settings" ? "side-link-active" : ""}`} type="button" onClick={() => setView("settings")}>
-          <span aria-hidden="true">⚙</span> Ajustes
+          <span aria-hidden="true">⊙</span> Ajustes
         </button>
         {isSuper ? <button className={`side-link ${view === "admin" ? "side-link-active" : ""}`} type="button" onClick={() => window.location.assign("/app/admin")}>
-          <span aria-hidden="true">◇</span> Admin
+          <span aria-hidden="true">⌘</span> Admin
         </button> : null}
       </nav>
-      <div className="sidebar-later">
-        <span className="eyebrow">WhatsApp</span>
-        <strong>{whatsappState === "connected" ? "Conectado" : "Conexão pendente"}</strong>
-        <p>{whatsappState === "connected" ? "Seu agente já pode receber conversas." : "Conecte um número elegível para iniciar o teste."}</p>
+      <div className={`sidebar-pulse sidebar-pulse-${liveStateTone}`}>
+        <span className="pulse-rail" aria-hidden="true"><i /></span>
+        <span className="sidebar-pulse-copy">
+          <span className="eyebrow">Canal ao vivo</span>
+          <strong>{liveStateLabel}</strong>
+          <small>{whatsappState === "connected" ? "WhatsApp recebendo mensagens" : "WhatsApp aguardando conexão"}</small>
+        </span>
         <button className="text-button" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Configurar →</button>
       </div>
       <div className="account-chip">
-        <span className="avatar">U</span>
+        <span className="avatar">{(draft.company || "U").slice(0, 1).toUpperCase()}</span>
         <span><strong>{isSuper ? "Conta super" : "Sua conta"}</strong><small>{draft.company || "Seu negócio"}</small></span>
         <button className="logout-button" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair"}</button>
       </div>
@@ -1297,10 +1520,10 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
 
   const bottomNav = (
     <nav className="bottom-nav" aria-label="Navegação mobile">
-      <button className={view === "dashboard" ? "active" : ""} type="button" onClick={openDashboard}><span aria-hidden="true">⌂</span>Início</button>
-      <button className={view === "inbox" ? "active" : ""} type="button" onClick={() => setView("inbox")}><span aria-hidden="true">▣</span>Conversas</button>
-      <button className={view === "wizard" ? "active" : ""} type="button" onClick={() => window.location.assign("/app/agente")}><span aria-hidden="true">◎</span>Agente</button>
-      <button className={view === "settings" || view === "admin" ? "active" : ""} type="button" onClick={() => setView("settings")}><span aria-hidden="true">⚙</span>Ajustes</button>
+      <button className={view === "dashboard" ? "active" : ""} type="button" onClick={openDashboard}><span aria-hidden="true">◒</span>Início</button>
+      <button className={view === "inbox" ? "active" : ""} type="button" onClick={() => setView("inbox")}><span aria-hidden="true">◌</span>Conversas</button>
+      <button className={view === "wizard" ? "active" : ""} type="button" onClick={() => window.location.assign("/app/agente")}><span aria-hidden="true">✳</span>Agente</button>
+      <button className={view === "settings" || view === "admin" ? "active" : ""} type="button" onClick={() => setView("settings")}><span aria-hidden="true">⊙</span>Ajustes</button>
     </nav>
   );
 
@@ -1356,20 +1579,24 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                 </section>
               </> : adminLoading ? <p className="admin-loading" role="status">Carregando indicadores…</p> : null}
             </>
-          ) : view === "inbox" ? (
-            <>
-              <header className="dashboard-header">
+           ) : view === "inbox" ? (
+             <>
+              <header className="dashboard-header inbox-page-header">
                 <div>
-                  <span className="eyebrow">Conversas</span>
-                  <h1>Inbox do WhatsApp</h1>
-                  <p>Assuma uma conversa ou devolva o atendimento para {draft.name || "seu agente"}.</p>
+                  <div className="header-kicker"><span className="eyebrow">Central de conversas</span><span className={`live-state live-state-${liveStateTone}`}><i />{liveStateLabel}</span></div>
+                  <h1>O atendimento acontece aqui.</h1>
+                  <p>{conversationCounts.human ? `${conversationCounts.human} conversa${conversationCounts.human === 1 ? " pede" : "s pedem"} sua atenção.` : `A ${draft.name || "Umi"} está cuidando das conversas em tempo real.`}</p>
                 </div>
-                <button className="button button-secondary" type="button" onClick={() => setInboxVersion((version) => version + 1)}>Atualizar</button>
+                <div className="header-actions">
+                  <span className="header-readout"><strong>{conversations.length}</strong><small>na fila</small></span>
+                  <button className="button button-secondary" type="button" onClick={() => setInboxVersion((version) => version + 1)}>Sincronizar</button>
+                </div>
               </header>
               <section className={`inbox-shell${selectedConversation ? " is-open" : ""}`} aria-live="polite">
-                <div className="inbox-list-pane" aria-label="Lista de conversas">
-                  <div className="inbox-list-toolbar">
-                    <div className="inbox-search">
+                 <div className="inbox-list-pane" aria-label="Lista de conversas">
+                   <div className="inbox-list-toolbar">
+                     <div className="inbox-list-heading"><div><span className="operator-label">fila</span><h2>Conversas</h2></div><span className={`live-state live-state-${liveStateTone}`}><i />{liveStateLabel}</span></div>
+                     <div className="inbox-search">
                       <span aria-hidden="true">⌕</span>
                       <input type="search" value={inboxSearch} onChange={(event) => setInboxSearch(event.target.value)} placeholder="Buscar conversa" aria-label="Buscar conversa" />
                     </div>
@@ -1413,8 +1640,8 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                                     <strong>{conversation.contactName || "Contato do WhatsApp"}</strong>
                                     <span className="conversation-time">{relativeTime(conversation.lastMessageAt ?? conversation.updatedAt)}</span>
                                   </span>
-                                  <span className="conversation-preview">{conversation.lastMessage || "Sem conteúdo disponível"}</span>
-                                </span>
+                                   <span className="conversation-preview">{conversation.lastMessage || (conversation.lastMessageType === "image" ? "Imagem enviada" : conversation.lastMessageType === "audio" ? "Áudio enviado" : "Sem conteúdo disponível")}</span>
+                                 </span>
                                 <span className={`status-pill status-pill-${status.tone}`}><i className={`status-dot status-dot-${status.tone}`} />{status.label}</span>
                               </button>
                             </li>
@@ -1434,21 +1661,26 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                       <header className="thread-header">
                         <button type="button" className="thread-back" aria-label="Voltar para conversas" onClick={() => setSelectedConversation(null)}>←</button>
                         <span className="conversation-avatar conversation-avatar-lg">{(selectedConversation.contactName || "Contato").slice(0, 2).toUpperCase()}</span>
-                        <span className="thread-identity">
-                          <strong>{selectedConversation.contactName || "Contato do WhatsApp"}</strong>
-                          <span className="thread-sub">
-                            <i className={`status-dot status-dot-${conversationStatus(selectedConversation.mode, selectedConversation.optedOutAt).tone}`} />
-                            {selectedConversation.optedOutAt ? "Contato solicitou opt-out" : selectedConversation.mode === "human" ? "Atendimento humano" : selectedConversation.mode === "closed" ? "Conversa encerrada" : `Atendido por ${draft.name || "Umi"}`}
-                          </span>
-                        </span>
-                        <span className="thread-actions">
-                          {selectedConversation.optedOutAt ? null : selectedConversation.mode === "human"
+                         <span className="thread-identity">
+                           <strong>{selectedConversation.contactName || "Contato do WhatsApp"}</strong>
+                           <span className="thread-sub">
+                             <i className={`status-dot status-dot-${conversationStatus(selectedConversation.mode, selectedConversation.optedOutAt).tone}`} />
+                             {selectedConversation.optedOutAt ? "Contato solicitou opt-out" : selectedConversation.mode === "human" ? "Atendimento humano" : selectedConversation.mode === "closed" ? "Conversa encerrada" : `Atendido por ${draft.name || "Umi"}`}
+                           </span>
+                         </span>
+                         <span className="thread-actions">
+                           <span className="thread-live-mark"><i /> ao vivo</span>
+                           {selectedConversation.optedOutAt ? null : selectedConversation.mode === "human"
                             ? <button className="button button-secondary" type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "resume")}>{conversationAction === selectedConversation.id ? "Salvando…" : "Devolver à Umi"}</button>
                             : <button className="button button-primary" type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "handoff")}>{conversationAction === selectedConversation.id ? "Salvando…" : "Assumir"}</button>}
                           <button className="button button-secondary" type="button" disabled={selectedConversation.mode === "closed" || conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "close")}>Encerrar</button>
                         </span>
-                      </header>
-                      <div className="thread-messages">
+                         </header>
+                       <div className={`thread-context-bar${selectedConversation.windowExpiresAt && selectedConversation.windowExpiresAt < clockNow ? " is-closed" : ""}`}>
+                         <span><b>{selectedConversation.qualificationStage ? `Qualificação: ${selectedConversation.qualificationStage}` : "Atendimento WhatsApp"}</b>{selectedConversation.summary ? ` · ${selectedConversation.summary}` : ""}</span>
+                         <span>{selectedConversation.windowExpiresAt && selectedConversation.windowExpiresAt > clockNow ? `Janela aberta até ${clockTime(selectedConversation.windowExpiresAt)}` : "Janela de 24h encerrada"}</span>
+                       </div>
+                       <div className="thread-messages">
                         {threadLoading ? (
                           <p className="thread-loading">Carregando mensagens…</p>
                         ) : conversationMessages.length ? (
@@ -1459,9 +1691,10 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                             const showSeparator = !prev || !isSameDay(prev.providerTimestamp ?? prev.createdAt, time);
                             return (
                               <Fragment key={message.id}>
-                                {showSeparator ? <div className="thread-day">{daySeparator(time)}</div> : null}
-                                <div className={`thread-message${outbound ? " thread-message-out" : " thread-message-in"}`}>
-                                  {message.type === "image" ? (
+                                 {showSeparator ? <div className="thread-day">{daySeparator(time)}</div> : null}
+                                 <div className={`thread-message${outbound ? " thread-message-out" : " thread-message-in"}`}>
+                                   <span className="thread-sender">{outbound ? message.id.startsWith("human:") ? "Você" : draft.name || "Umi" : selectedConversation.contactName || "Cliente"}</span>
+                                   {message.type === "image" ? (
                                     <div className="thread-media">
                                       {message.mediaUrl ? <Image unoptimized src={message.mediaUrl} width={480} height={480} alt="Imagem enviada na conversa" /> : <span className="thread-media-fallback">Imagem indisponível</span>}
                                       {message.body ? <p>{message.body}</p> : null}
@@ -1474,7 +1707,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                                   ) : (
                                     <p>{message.body || "Conteúdo expirado"}</p>
                                   )}
-                                  <span className="thread-meta">{clockTime(time)}{outbound ? <i className="thread-delivery" data-status={message.status}>{message.status === "read" || message.status === "delivered" ? "✓✓" : "✓"}</i> : null}</span>
+                                   <span className="thread-meta">{clockTime(time)}{outbound ? <i className="thread-delivery" data-status={message.status} title={`Estado: ${message.status}`}>{message.status === "failed" ? "!" : message.status === "send_unknown" ? "?" : message.status === "read" || message.status === "delivered" ? "✓✓" : "✓"}</i> : null}</span>
                                 </div>
                               </Fragment>
                             );
@@ -1484,7 +1717,7 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                         )}
                         <div ref={threadAnchorRef} />
                       </div>
-                      {selectedConversation.mode === "human" && !selectedConversation.optedOutAt ? (
+                      {selectedConversation.mode === "human" && !selectedConversation.optedOutAt && (!selectedConversation.windowExpiresAt || selectedConversation.windowExpiresAt > clockNow) ? (
                         <form className="human-reply" onSubmit={sendHumanReply}>
                           <textarea id="human-message" ref={composerRef} value={humanReply} rows={1} maxLength={4096} onChange={autoGrow} onKeyDown={replyKeyDown} placeholder="Escreva como pessoa…" aria-label="Responder como pessoa" />
                           <button type="submit" className="button button-primary" disabled={!humanReply.trim() || sendingReply}>{sendingReply ? "Enviando…" : "Enviar"}</button>
@@ -1492,8 +1725,10 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                       ) : (
                         <div className={`thread-mode-bar${selectedConversation.optedOutAt ? " thread-mode-bar-locked" : ""}`}>
                           {selectedConversation.optedOutAt ? (
-                            <><span className="thread-mode-icon" aria-hidden="true">⊘</span><p>Novas mensagens estão bloqueadas porque o contato pediu opt-out.</p></>
-                          ) : selectedConversation.mode === "closed" ? (
+                             <><span className="thread-mode-icon" aria-hidden="true">⊘</span><p>Novas mensagens estão bloqueadas porque o contato pediu opt-out.</p></>
+                           ) : selectedConversation.mode === "human" && selectedConversation.windowExpiresAt && selectedConversation.windowExpiresAt <= clockNow ? (
+                             <><span className="thread-mode-icon" aria-hidden="true">!</span><p>A janela de atendimento de 24 horas encerrou. Aguarde uma nova mensagem do contato para responder.</p></>
+                           ) : selectedConversation.mode === "closed" ? (
                             <><span className="thread-mode-icon" aria-hidden="true">✓</span><p>Conversa encerrada. Reabra assumindo o atendimento para responder.</p><button className="button button-secondary" type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "handoff")}>Assumir</button></>
                           ) : (
                             <><span className="thread-mode-icon" aria-hidden="true">◎</span><p>A Umi está cuidando desta conversa.</p><button className="button button-primary" type="button" disabled={conversationAction === selectedConversation.id} onClick={() => void changeConversation(selectedConversation, "handoff")}>{conversationAction === selectedConversation.id ? "Salvando…" : "Assumir"}</button></>
@@ -1538,8 +1773,8 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                 </section>
               </div>
             </>
-          ) : !accountLoaded ? (
-            <section className="dashboard-skeleton" aria-label="Carregando painel" role="status">
+           ) : !accountLoaded ? (
+             <section className="dashboard-skeleton" aria-label="Carregando painel" role="status">
               <Skeleton style={{ height: 32, width: 220 }} />
               <Skeleton style={{ height: 18, width: 280 }} />
               <div className="dashboard-grid">
@@ -1547,18 +1782,25 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
                 <Skeleton style={{ height: 240 }} />
                 <Skeleton style={{ height: 240 }} />
               </div>
-            </section>
-          ) : (
-            <>
-          <header className="dashboard-header">
+             </section>
+           ) : (
+             <>
+          <header className="dashboard-header operator-page-header">
             <div>
-              <span className="eyebrow">Visão geral</span>
-              <h1>Seu painel.</h1>
-              <p>{identityReady ? `${draft.name || "Seu agente"} está pronto para os próximos passos.` : "Seu primeiro agente está quase pronto."}</p>
+              <div className="header-kicker"><span className="eyebrow">Sala de controle</span><span className={`live-state live-state-${liveStateTone}`}><i />{liveStateLabel}</span></div>
+              <h1>{whatsappReady ? "O que precisa de atenção?" : "Seu painel começa aqui."}</h1>
+              <p>{whatsappReady
+                ? conversationCounts.human
+                  ? `${conversationCounts.human} conversa${conversationCounts.human === 1 ? " espera" : "s esperam"} uma pessoa agora.`
+                  : `A ${draft.name || "Umi"} está cuidando do próximo cliente.`
+                : identityReady ? `${draft.name || "Seu agente"} está pronto para os próximos passos.` : "Seu primeiro agente está quase pronto."}</p>
             </div>
-            <button className="button button-primary" type="button" onClick={() => { setStep(nextStep); setView("wizard"); }}>
-              {nextAction} <span aria-hidden="true">→</span>
-            </button>
+            <div className="header-actions">
+              <span className="header-clock"><strong>{clockNow ? new Date(clockNow).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "--:--"}</strong><small>horário local</small></span>
+              <button className="button button-primary" type="button" onClick={() => { setStep(nextStep); setView("wizard"); }}>
+                {whatsappReady ? "Ajustar agente" : nextAction} <span aria-hidden="true">→</span>
+              </button>
+            </div>
           </header>
 
           {!whatsappReady && (
@@ -1575,74 +1817,73 @@ export function UmiExperience({ initialView = "landing", initialStep = 0, mode =
             </section>
           )}
 
-          <section className="dashboard-grid">
-            <article className="agent-overview">
-              <div className="card-heading">
-                <div>
-                  <span className="eyebrow">Seu agente</span>
-                  <h2>{draft.name || "Seu agente"}</h2>
+          {whatsappReady ? (
+            <>
+              <section className="operator-hero" aria-labelledby="operator-hero-title">
+                <div className="operator-hero-copy">
+                  <span className="operator-label">agora</span>
+                  <h2 id="operator-hero-title">{conversationCounts.human ? "Tem conversa esperando por você." : "Nenhuma conversa parada."}</h2>
+                  <p>{conversationCounts.human ? "Assuma o fio certo e a Umi pausa o atendimento automático até você devolver a conversa." : "O canal está respirando normalmente. A Umi responde, qualifica e chama você quando precisa."}</p>
+                  <button className="button button-signal" type="button" onClick={() => setView("inbox")}>{conversationCounts.human ? "Abrir fila humana" : "Ver conversas"} <span aria-hidden="true">↗</span></button>
                 </div>
-                <span className="status-pill"><StatusDot /> {whatsappReady ? "Ativo" : identityReady ? "Configuração salva" : "Em configuração"}</span>
-              </div>
-              <p className="agent-purpose">{draft.objective}</p>
-              <div className="agent-facts">
-                <div><span>Tom de voz</span><strong>{draft.tone}</strong></div>
-                <div><span>Conhecimento</span><strong>{sources.length} fontes · {products.length} produtos</strong></div>
-                <div><span>Qualificação</span><strong>{qualificationQuestions.filter(Boolean).length} perguntas</strong></div>
-              </div>
-              <div className="agent-actions">
-                <button className="button button-primary" type="button" onClick={() => { setStep(3); setView("wizard"); }}>
-                  Conversar com {draft.name || "seu agente"}
-                </button>
-                <button className="button button-secondary" type="button" onClick={() => { setStep(0); setView("wizard"); }}>
-                  Editar agente
-                </button>
-                <button className="button button-secondary" type="button" onClick={() => { setStep(1); setView("wizard"); }}>
-                  Gerenciar catálogo
-                </button>
-              </div>
-            </article>
-
-            <article className="readiness-card">
-              <span className="eyebrow">Prontidão</span>
-              <div className="readiness-score"><strong>{readiness}</strong><span>%</span></div>
-              <div className="readiness-track"><span style={{ width: `${readiness}%` }} /></div>
-              <ul>
-                <li className={identityReady ? "" : "muted-item"}><span className="check">{identityReady ? "✓" : "○"}</span> Negócio definido</li>
-                <li className={knowledgeReady ? "" : "muted-item"}><span className="check">{knowledgeReady ? "✓" : "○"}</span> Base ou catálogo conectado</li>
-                <li className={behaviorReady ? "" : "muted-item"}><span className="check">{behaviorReady ? "✓" : "○"}</span> Qualificação configurada</li>
-                <li className={testReady ? "" : "muted-item"}><span className="check">{testReady ? "✓" : "○"}</span> Teste concluído</li>
-                <li className={whatsappReady ? "" : "muted-item"}><span className="check">{whatsappReady ? "✓" : "○"}</span> WhatsApp conectado</li>
-              </ul>
-            </article>
-
-            <article className={`usage-card usage-card-${aiUsageState}`} aria-live="polite">
-              <div className="usage-card-heading">
-                <div>
-                  <span className="eyebrow">{isSuper ? "Uso mensal" : "Franquia mensal"}</span>
-                  <h2>{aiUsage ? isSuper ? `${aiUsage.used.toLocaleString("pt-BR")} respostas este mês` : `${aiUsage.used.toLocaleString("pt-BR")} de ${(aiUsage.limit ?? 0).toLocaleString("pt-BR")} respostas` : "Carregando uso…"}</h2>
+                <div className="operator-wave" aria-label={`Canal ${liveStateLabel.toLowerCase()}`}>
+                  <div className="operator-wave-top"><span>canal whatsapp</span><strong>{liveStateLabel}</strong></div>
+                  <div className="operator-wave-track" aria-hidden="true">{Array.from({ length: 18 }).map((_, index) => <i key={index} style={{ height: `${22 + ((index * 17) % 54)}%` }} />)}</div>
+                  <div className="operator-wave-bottom"><span>entrada</span><span className="operator-wave-dot" /><span>resposta automática</span><span className="operator-wave-time">{relativeTime(clockNow)}</span></div>
                 </div>
-                {isSuper ? <strong>Sem franquia</strong> : aiUsageState === "warning" ? <strong>{Math.floor(aiUsageRatio * 100)}% da franquia</strong> : aiUsageState === "paused" ? <strong>Agente pausado</strong> : null}
-              </div>
-              {aiUsage ? isSuper ? <p>O acesso comercial é ilimitado; tokens, buscas em arquivos e custos continuam contabilizados.</p> : <>
-                <div className="usage-track" role="progressbar" aria-label="Respostas de IA usadas no mês" aria-valuemin={0} aria-valuemax={aiUsage.limit ?? 0} aria-valuenow={Math.min(aiUsage.used, aiUsage.limit ?? 0)}><span style={{ width: `${Math.min(aiUsageRatio * 100, 100)}%` }} /></div>
-                <p>{aiUsageState === "paused" ? "A franquia foi atingida. Novas respostas automáticas estão pausadas e as conversas seguem para atendimento humano." : aiUsageState === "warning" ? "Você chegou a 80% da franquia. Faça upgrade antes do limite para manter as respostas automáticas." : "A contagem reinicia no próximo ciclo. Não há cobrança automática por excedente."}</p>
-              </> : <p>Consultando a franquia vigente do seu plano.</p>}
-            </article>
-          </section>
+              </section>
 
-          <section className="activity-section">
-            <div className="section-heading-row">
-              <div><span className="eyebrow">Atividade recente</span><h2>O que seu agente já sabe fazer</h2></div>
-              <button className="text-button" type="button" onClick={() => { setStep(2); setView("wizard"); }}>Ver configuração →</button>
-            </div>
-            <div className="activity-list">
-              <div><span className="activity-icon">⌕</span><span><strong>Busca na base</strong><small>Responde usando somente fontes aprovadas</small></span><em>{sources.length ? "Configurado" : "Pendente"}</em></div>
-              <div><span className="activity-icon">▧</span><span><strong>Catálogo com foto</strong><small>{products.length ? `${products.length} produtos com preço e disponibilidade` : "Mostre produtos reais pelo WhatsApp"}</small></span><em>{products.length ? "Configurado" : "Pendente"}</em></div>
-              <div><span className="activity-icon">?</span><span><strong>Qualificação natural</strong><small>Coleta até três informações antes do handoff</small></span><em>{behaviorReady ? "Configurado" : "Pendente"}</em></div>
-              <div><span className="activity-icon">↗</span><span><strong>Transferência humana</strong><small>Reconhece limites e chama sua equipe</small></span><em>{enabledTools.includes("transferir_humano") ? "Configurado" : "Pendente"}</em></div>
-            </div>
-          </section>
+              <section className="operator-stats" aria-label="Resumo operacional">
+                <article className="operator-stat operator-stat-alert"><span className="operator-stat-mark">!</span><span><small>precisam de você</small><strong>{conversationCounts.human}</strong></span><em>{conversationCounts.human ? "fila humana" : "tudo em dia"}</em></article>
+                <article className="operator-stat"><span className="operator-stat-mark">↗</span><span><small>com a Umi</small><strong>{conversationCounts.bot}</strong></span><em>atendimento ativo</em></article>
+                <article className="operator-stat"><span className="operator-stat-mark">○</span><span><small>encerradas</small><strong>{conversationCounts.closed}</strong></span><em>histórico recente</em></article>
+              </section>
+
+              <section className="operator-grid">
+                <article className="operator-queue-card">
+                  <div className="operator-card-heading"><div><span className="operator-label">fila humana</span><h2>Conversas que pedem contexto</h2></div><button className="text-button" type="button" onClick={() => setView("inbox")}>Abrir todas →</button></div>
+                  {conversations.filter((conversation) => conversation.mode === "human").length ? <div className="operator-queue-list">
+                    {conversations.filter((conversation) => conversation.mode === "human").slice(0, 4).map((conversation) => <button type="button" className="operator-queue-row" key={conversation.id} onClick={() => { setView("inbox"); void openConversation(conversation); }}>
+                      <span className="conversation-avatar">{(conversation.contactName || "Contato").slice(0, 2).toUpperCase()}</span><span><strong>{conversation.contactName || "Contato do WhatsApp"}</strong><small>{conversation.lastMessage || "Mensagem sem texto"}</small></span><time>{relativeTime(conversation.lastMessageAt ?? conversation.updatedAt)}</time><span aria-hidden="true">→</span>
+                    </button>)}
+                  </div> : <div className="operator-empty"><span>✓</span><strong>Você está em dia.</strong><p>Quando alguém pedir uma pessoa, a conversa aparece aqui.</p></div>}
+                </article>
+                <article className="operator-signal-card">
+                  <div className="operator-card-heading"><div><span className="operator-label">sinal do canal</span><h2>Umi está {liveState === "live" ? "online" : "voltando"}</h2></div><span className={`signal-orb signal-orb-${liveStateTone}`}><i /></span></div>
+                  <p className="operator-signal-copy">Atualizações de conversas, recibos e conexão chegam sem você precisar recarregar a tela.</p>
+                  <div className="signal-meter"><span style={{ width: liveState === "live" ? "100%" : liveState === "syncing" ? "62%" : "28%" }} /></div>
+                  <dl className="signal-readout"><div><dt>agente</dt><dd>{agentStatus === "active" ? "Ativo" : agentStatus === "paused" ? "Pausado" : "Rascunho"}</dd></div><div><dt>plano</dt><dd>{planNames[currentPlan] ?? currentPlan}</dd></div><div><dt>última leitura</dt><dd>{liveState === "live" ? "agora" : "tentando"}</dd></div></dl>
+                </article>
+              </section>
+
+              <section className="operator-lower-grid">
+                <article className="operator-agent-card">
+                  <div className="operator-card-heading"><div><span className="operator-label">configuração</span><h2>{draft.name || "Seu agente"}</h2></div><button className="text-button" type="button" onClick={() => { setStep(0); setView("wizard"); }}>Editar agente →</button></div>
+                  <p>{draft.objective || "Defina o objetivo do seu agente para começar."}</p>
+                  <div className="operator-readiness"><span><strong>{readiness}%</strong> pronto</span><div className="readiness-track"><span style={{ width: `${readiness}%` }} /></div></div>
+                  <div className="operator-agent-facts"><span><small>conhecimento</small><strong>{sources.length} fontes · {products.length} produtos</strong></span><span><small>tom</small><strong>{draft.tone}</strong></span></div>
+                </article>
+                <article className={`operator-usage-card usage-card-${aiUsageState}`} aria-live="polite">
+                  <div className="operator-card-heading"><div><span className="operator-label">franquia mensal</span><h2>{aiUsage ? isSuper ? `${aiUsage.used.toLocaleString("pt-BR")} respostas` : `${aiUsage.used.toLocaleString("pt-BR")} de ${(aiUsage.limit ?? 0).toLocaleString("pt-BR")}` : "…"}</h2></div><span className="usage-stamp">{isSuper ? "sem franquia" : currentPlan}</span></div>
+                  {aiUsage ? <><div className="usage-track" role="progressbar" aria-label="Respostas de IA usadas no mês" aria-valuemin={0} aria-valuemax={aiUsage.limit ?? 0} aria-valuenow={Math.min(aiUsage.used, aiUsage.limit ?? 0)}><span style={{ width: `${Math.min(aiUsageRatio * 100, 100)}%` }} /></div><p>{aiUsageState === "paused" ? "A franquia foi atingida; novas conversas seguem para uma pessoa." : aiUsageState === "warning" ? "Você está perto do limite deste ciclo." : "Respostas automáticas contabilizadas neste ciclo."}</p></> : <p>Consultando a franquia vigente do seu plano.</p>}
+                </article>
+              </section>
+            </>
+          ) : (
+            <>
+              <section className="dashboard-grid">
+                <article className="agent-overview">
+                  <div className="card-heading"><div><span className="eyebrow">Seu agente</span><h2>{draft.name || "Seu agente"}</h2></div><span className="status-pill"><StatusDot tone={agentStatus === "active" ? "green" : "coral"} /> {agentStatus === "active" ? "Ativo" : identityReady ? "Configuração salva" : "Em configuração"}</span></div>
+                  <p className="agent-purpose">{draft.objective}</p>
+                  <div className="agent-facts"><div><span>Tom de voz</span><strong>{draft.tone}</strong></div><div><span>Conhecimento</span><strong>{sources.length} fontes · {products.length} produtos</strong></div><div><span>Qualificação</span><strong>{qualificationQuestions.filter(Boolean).length} perguntas</strong></div></div>
+                  <div className="agent-actions"><button className="button button-primary" type="button" onClick={() => { setStep(3); setView("wizard"); }}>Conversar com {draft.name || "seu agente"}</button><button className="button button-secondary" type="button" onClick={() => { setStep(0); setView("wizard"); }}>Editar agente</button><button className="button button-secondary" type="button" onClick={() => { setStep(1); setView("wizard"); }}>Gerenciar catálogo</button></div>
+                </article>
+                <article className="readiness-card"><span className="eyebrow">Prontidão</span><div className="readiness-score"><strong>{readiness}</strong><span>%</span></div><div className="readiness-track"><span style={{ width: `${readiness}%` }} /></div><ul><li className={identityReady ? "" : "muted-item"}><span className="check">{identityReady ? "✓" : "○"}</span> Negócio definido</li><li className={knowledgeReady ? "" : "muted-item"}><span className="check">{knowledgeReady ? "✓" : "○"}</span> Base ou catálogo conectado</li><li className={behaviorReady ? "" : "muted-item"}><span className="check">{behaviorReady ? "✓" : "○"}</span> Qualificação configurada</li><li className={testReady ? "" : "muted-item"}><span className="check">{testReady ? "✓" : "○"}</span> Teste concluído</li><li className={whatsappReady ? "" : "muted-item"}><span className="check">{whatsappReady ? "✓" : "○"}</span> WhatsApp conectado</li></ul></article>
+                <article className={`usage-card usage-card-${aiUsageState}`} aria-live="polite"><div className="usage-card-heading"><div><span className="eyebrow">{isSuper ? "Uso mensal" : "Franquia mensal"}</span><h2>{aiUsage ? isSuper ? `${aiUsage.used.toLocaleString("pt-BR")} respostas este mês` : `${aiUsage.used.toLocaleString("pt-BR")} de ${(aiUsage.limit ?? 0).toLocaleString("pt-BR")} respostas` : "Carregando uso…"}</h2></div>{isSuper ? <strong>Sem franquia</strong> : aiUsageState === "warning" ? <strong>{Math.floor(aiUsageRatio * 100)}% da franquia</strong> : aiUsageState === "paused" ? <strong>Agente pausado</strong> : null}</div>{aiUsage ? isSuper ? <p>O acesso comercial é ilimitado; tokens e custos continuam contabilizados.</p> : <><div className="usage-track" role="progressbar" aria-label="Respostas de IA usadas no mês" aria-valuemin={0} aria-valuemax={aiUsage.limit ?? 0} aria-valuenow={Math.min(aiUsage.used, aiUsage.limit ?? 0)}><span style={{ width: `${Math.min(aiUsageRatio * 100, 100)}%` }} /></div><p>{aiUsageState === "paused" ? "A franquia foi atingida. As conversas seguem para atendimento humano." : aiUsageState === "warning" ? "Você chegou a 80% da franquia." : "A contagem reinicia no próximo ciclo."}</p></> : <p>Consultando a franquia vigente do seu plano.</p>}</article>
+              </section>
+              <section className="activity-section"><div className="section-heading-row"><div><span className="eyebrow">Próximo passo</span><h2>Deixe a sala pronta para receber</h2></div><button className="text-button" type="button" onClick={() => { setStep(nextStep); setView("wizard"); }}>Continuar →</button></div><div className="activity-list"><div><span className="activity-icon">⌕</span><span><strong>Busca na base</strong><small>Responde usando somente fontes aprovadas</small></span><em>{sources.length ? "Configurado" : "Pendente"}</em></div><div><span className="activity-icon">▧</span><span><strong>Catálogo com foto</strong><small>{products.length ? `${products.length} produtos com preço e disponibilidade` : "Mostre produtos reais pelo WhatsApp"}</small></span><em>{products.length ? "Configurado" : "Pendente"}</em></div><div><span className="activity-icon">?</span><span><strong>Qualificação natural</strong><small>Coleta até três informações antes do handoff</small></span><em>{behaviorReady ? "Configurado" : "Pendente"}</em></div><div><span className="activity-icon">↗</span><span><strong>Transferência humana</strong><small>Reconhece limites e chama sua equipe</small></span><em>{enabledTools.includes("transferir_humano") ? "Configurado" : "Pendente"}</em></div></div></section>
+            </>
+          )}
             </>
           )}
         </section>

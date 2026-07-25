@@ -21,6 +21,7 @@ import {
   type AgentConfig,
   type AgentMessage,
 } from "./openai";
+import { notifyWorkspace } from "./realtime";
 
 const JSON_HEADERS = {
   "cache-control": "no-store",
@@ -1609,6 +1610,7 @@ async function sendHumanMessage(
         `UPDATE messages SET status = 'send_unknown', updated_at = unixepoch() * 1000
          WHERE id = ?1 AND workspace_id = ?2 AND status = 'pending'`,
       ).bind(messageId, context.workspace.id).run();
+      await notifyWorkspace(env, context.workspace.id, ["conversations", "messages"]);
     }
     if (existing.status === "pending" || existing.status === "send_unknown") {
       return json(
@@ -1622,6 +1624,7 @@ async function sendHumanMessage(
   await db.prepare(
     "UPDATE conversations SET updated_at = ?1 WHERE id = ?2 AND workspace_id = ?3",
   ).bind(createdAt, id, context.workspace.id).run();
+  await notifyWorkspace(env, context.workspace.id, ["conversations", "messages"]);
 
   try {
     const sent = await sendWhatsAppTextTransport({
@@ -1641,6 +1644,7 @@ async function sendHumanMessage(
         `UPDATE messages SET meta_message_id = ?1, status = 'sent', provider_timestamp = ?2,
          updated_at = ?2 WHERE id = ?3 AND workspace_id = ?4 AND status = 'pending'`,
       ).bind(sent.messageId, createdAt, messageId, context.workspace.id).run();
+      await notifyWorkspace(env, context.workspace.id, ["conversations", "messages"]);
     } catch {
       console.error(JSON.stringify({ event: "human_message_persistence_unknown" }));
       try {
@@ -1661,6 +1665,7 @@ async function sendHumanMessage(
         `UPDATE messages SET status = ?1, updated_at = unixepoch() * 1000
          WHERE id = ?2 AND workspace_id = ?3 AND status = 'pending'`,
       ).bind(status, messageId, context.workspace.id).run();
+      await notifyWorkspace(env, context.workspace.id, ["conversations", "messages"]);
     } catch {
       console.error(JSON.stringify({ event: "human_message_status_unknown" }));
     }
@@ -1676,6 +1681,7 @@ async function sendHumanMessage(
 
 async function changeConversationMode(
   db: Database,
+  env: Env,
   umiSession: UmiSession,
   workspaceId: string,
   id: string,
@@ -1710,6 +1716,7 @@ async function changeConversationMode(
   if (updated.meta.changes !== 1) {
     throw new ApiError(409, "CONVERSATION_NOT_UPDATED", "A conversa não pôde ser atualizada.");
   }
+  await notifyWorkspace(env, workspaceId, ["conversations", "messages"]);
   return json({ conversation: { id, mode } });
 }
 
@@ -1897,6 +1904,7 @@ async function deleteAccount(
        updated_at = ?1 WHERE id = ?2`,
     ).bind(now, context.workspace.id),
   ]);
+  await notifyWorkspace(env, context.workspace.id, ["account", "connection", "conversations", "messages"]);
   return empty();
 }
 
@@ -1977,7 +1985,7 @@ export async function handlePrivateApi(request: Request, env: Env): Promise<Resp
       if (id) {
         if (mode === "bot") assertWritable(context);
         return request.method === "POST"
-          ? await changeConversationMode(db, umiSession, context.workspace.id, id, mode)
+          ? await changeConversationMode(db, env, umiSession, context.workspace.id, id, mode)
           : methodNotAllowed("POST");
       }
     }

@@ -54,6 +54,7 @@ import {
   type AgentMessage,
   type AgentRunResult,
 } from "./openai";
+import { notifyWorkspace, type RealtimeResource } from "./realtime";
 
 const JSON_HEADERS = {
   "cache-control": "no-store",
@@ -650,7 +651,8 @@ async function metaWebhook(request: Request, env: Env): Promise<Response> {
     if (!connection) continue;
 
     if (event.kind === "meta.message.received") {
-      await persistWhatsAppInbound(db, event, connection.workspace_id);
+      const persisted = await persistWhatsAppInbound(db, event, connection.workspace_id);
+      if (persisted.inserted) await notifyWorkspace(env, connection.workspace_id, ["conversations", "messages"]);
     }
     const status = await persistWebhookEvent(
       db,
@@ -1072,6 +1074,7 @@ async function startWhatsAppConnection(request: Request, env: Env): Promise<Resp
   try {
     const state = await startBaileysSession(env, id);
     await recordAudit(db, workspace.id, "baileys.connect.started", {}, session.userId);
+    await notifyWorkspace(env, workspace.id, ["account", "connection"]);
     return json({ method: "qr", ...state });
   } catch (error) {
     const rejected = error instanceof WhatsAppTransportError
@@ -1177,6 +1180,7 @@ async function disconnectWhatsApp(request: Request, env: Env): Promise<Response>
     ).bind(workspace.id),
   ]);
   await recordAudit(db, workspace.id, "baileys.connect.disconnected", {}, session.userId);
+  await notifyWorkspace(env, workspace.id, ["account", "connection"]);
   return json({ connected: false });
 }
 
@@ -1676,6 +1680,7 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
           text,
           media,
         }, connection.workspace_id, mediaKey);
+        if (persisted.inserted) await notifyWorkspace(env, connection.workspace_id, ["conversations", "messages"]);
         if (!persisted.inserted && mediaKey && env.MEDIA) await env.MEDIA.delete(mediaKey);
       } catch (error) {
         if (mediaKey && env.MEDIA) await env.MEDIA.delete(mediaKey);
@@ -1743,6 +1748,10 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
     }
     const state = await persistWebhookEvent(db, event, connection.workspace_id, storedKind);
     if (state === "received" || state === "failed") await enqueueEvents(db, eventQueue(env), [event]);
+    const liveResources: RealtimeResource[] = type === "connection"
+      ? ["account", "connection"]
+      : type === "status" ? ["messages"] : ["conversations", "messages"];
+    await notifyWorkspace(env, connection.workspace_id, liveResources);
     return json({ accepted: true });
   } catch (error) {
     if (error instanceof IntegrationInputError) return fail(400, error.code, error.message);
@@ -3183,6 +3192,12 @@ export async function processIntegrationBatch(batch: MessageBatch<unknown>, env:
       else if (event.kind.endsWith(".status.updated")) await processWhatsAppStatus(db, event, claim.storedKind);
       else if (event.provider === "asaas") await processAsaasEntitlement(db, env, event, claim.storedKind);
       await markWebhookProcessed(db, event);
+      const liveResources: RealtimeResource[] = event.kind.endsWith(".status.updated")
+        ? ["messages"]
+        : event.kind.endsWith(".message.received")
+          ? ["account", "conversations", "messages"]
+          : ["account"];
+      await notifyWorkspace(env, event.workspaceId!, liveResources);
       message.ack();
     } catch (error) {
       const code = error instanceof OpenAIError
@@ -3213,6 +3228,7 @@ export async function processIntegrationBatch(batch: MessageBatch<unknown>, env:
            processed_at = unixepoch() * 1000, result_json = NULL, result_expires_at = NULL,
            updated_at = unixepoch() * 1000 WHERE provider = ?2 AND event_id = ?3`,
         ).bind(code.slice(0, 120), event.provider, event.eventKey).run();
+        await notifyWorkspace(env, event.workspaceId!, ["account", "conversations", "messages"]);
         console.error(JSON.stringify({ event: "integration_failed_handoff", code, attempts: claim.attempts }));
         message.ack();
         continue;
