@@ -165,3 +165,29 @@ test("migration 0008 backfills Meta and 0009 accepts Baileys events", async () =
     db.close();
   }
 });
+
+test("migration 0011 adiciona controle de leitura e motivo de handoff", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    for (const name of [
+      "0000_glamorous_norrin_radd.sql",
+      "0001_graceful_katie_power.sql",
+      "0002_silly_aqueduct.sql",
+      "0003_chemical_purple_man.sql",
+      "0004_lucky_skreet.sql",
+      "0005_chunky_nightshade.sql",
+      "0006_productive_queen_noir.sql",
+      "0007_wakeful_stark_industries.sql",
+      "0008_cloudy_captain_universe.sql",
+      "0009_abnormal_scarlet_witch.sql",
+      "0010_rainy_cannonball.sql",
+    ]) db.exec(await migration(name));
+
+    db.exec(await migration("0011_conversation_control.sql"));
+    const columns = db.prepare("PRAGMA table_info(conversations)").all().map((row) => row.name);
+    assert.ok(columns.includes("last_read_at"));
+    assert.ok(columns.includes("handoff_reason"));
+  } finally {
+    db.close();
+  }
+});

@@ -341,6 +341,8 @@ export const conversations = sqliteTable(
     }),
     lastInboundAt: integer("last_inbound_at", { mode: "timestamp_ms" }),
     windowExpiresAt: integer("window_expires_at", { mode: "timestamp_ms" }),
+    lastReadAt: integer("last_read_at", { mode: "timestamp_ms" }),
+    handoffReason: text("handoff_reason"),
     createdAt: integer("created_at", { mode: "timestamp_ms" })
       .notNull()
       .default(nowMs),

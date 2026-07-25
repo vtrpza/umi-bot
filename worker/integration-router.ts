@@ -168,6 +168,7 @@ type WhatsAppMessageEvent = {
   timestamp: string;
   messageType: string;
   text: string | null;
+  contactName?: string;
   media: {
     id: string;
     mimeType: string;
@@ -577,16 +578,17 @@ async function persistWhatsAppInbound(
   const timestamp = new Date(event.timestamp).getTime();
   const conversation = await db.prepare(
     `INSERT INTO conversations
-       (id, workspace_id, wa_contact_id, opt_in_source, opt_in_purpose, opt_in_version,
+       (id, workspace_id, wa_contact_id, contact_name, opt_in_source, opt_in_purpose, opt_in_version,
         opt_in_at, last_inbound_at, window_expires_at, updated_at)
-     VALUES (?1, ?2, ?3, 'whatsapp_inbound', 'customer_service', 'mvp-2026-07-21', ?4, ?4, ?5, ?6)
+     VALUES (?1, ?2, ?3, ?4, 'whatsapp_inbound', 'customer_service', 'mvp-2026-07-21', ?5, ?5, ?6, ?7)
      ON CONFLICT(workspace_id, wa_contact_id) DO UPDATE SET
-       last_inbound_at = max(coalesce(last_inbound_at, 0), excluded.last_inbound_at),
-       window_expires_at = max(coalesce(window_expires_at, 0), excluded.window_expires_at),
+       contact_name = coalesce(excluded.contact_name, conversations.contact_name),
+       last_inbound_at = max(coalesce(conversations.last_inbound_at, 0), excluded.last_inbound_at),
+       window_expires_at = max(coalesce(conversations.window_expires_at, 0), excluded.window_expires_at),
        updated_at = excluded.updated_at
      RETURNING id`,
   ).bind(
-    crypto.randomUUID(), workspaceId, event.from, timestamp, timestamp + DAY_MS, now,
+    crypto.randomUUID(), workspaceId, event.from, event.contactName ?? null, timestamp, timestamp + DAY_MS, now,
   ).first<string>("id");
   if (!conversation) throw new Error("conversation_upsert_failed");
 
@@ -1637,6 +1639,7 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
       const timestamp = validBridgeString(value.timestamp, 64);
       const messageType = validBridgeString(value.messageType, 20);
       const text = value.text === null || value.text === undefined ? null : validBridgeString(value.text, 4_096);
+      const contactName = validBridgeString(value.contactName, 160);
       if (!rawMessageId || !from || !/^55\d{10,11}$/.test(from) || !timestamp
         || !Number.isFinite(new Date(timestamp).getTime()) || !messageType
         || !["text", "image", "audio", "unsupported"].includes(messageType)) {
@@ -1674,11 +1677,12 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
       try {
         const persisted = await persistWhatsAppInbound(db, {
           entityId,
-          from,
-          timestamp,
-          messageType,
-          text,
-          media,
+         from,
+         timestamp,
+         messageType,
+         text,
+         ...(contactName ? { contactName } : {}),
+         media,
         }, connection.workspace_id, mediaKey);
         if (persisted.inserted) await notifyWorkspace(env, connection.workspace_id, ["conversations", "messages"]);
         if (!persisted.inserted && mediaKey && env.MEDIA) await env.MEDIA.delete(mediaKey);
@@ -1904,9 +1908,10 @@ async function automaticHandoff(
 ): Promise<void> {
   await db.batch([
     db.prepare(
-      `UPDATE conversations SET mode = 'human', updated_at = unixepoch() * 1000
+      `UPDATE conversations SET mode = 'human', handoff_reason = ?3,
+       updated_at = unixepoch() * 1000
        WHERE id = ?1 AND workspace_id = ?2`,
-    ).bind(conversationId, workspaceId),
+    ).bind(conversationId, workspaceId, reason),
     db.prepare(
       `UPDATE messages SET status = 'ignored', updated_at = unixepoch() * 1000
        WHERE workspace_id = ?1 AND conversation_id = ?2 AND direction = 'outbound'

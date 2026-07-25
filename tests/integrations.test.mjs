@@ -36,6 +36,7 @@ test("valida e normaliza webhook Meta sem confiar no body", async () => {
         field: "messages",
         value: {
           metadata: { phone_number_id: "987654321" },
+          contacts: [{ wa_id: "5511999999999", profile: { name: "Maria Cliente" } }],
           messages: [{
             id: "wamid.12345678",
             from: "5511999999999",
@@ -80,6 +81,7 @@ test("valida e normaliza webhook Meta sem confiar no body", async () => {
   assert.equal(events.length, 3);
   assert.equal(events[0].eventKey, "meta:message:wamid.12345678");
   assert.equal(events[0].text, "Olá");
+  assert.equal(events[0].contactName, "Maria Cliente");
   assert.equal(events[0].media, null);
   assert.deepEqual(events[1].media, {
     id: "2754859441498128",

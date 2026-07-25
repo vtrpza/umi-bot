@@ -1443,15 +1443,67 @@ function conversationId(path: string, suffix: string): string | null {
 }
 
 async function listConversations(db: Database, workspaceId: string, url: URL): Promise<Response> {
-  const requestedLimit = Number(url.searchParams.get("limit") ?? 50);
+  const requestedLimit = Number(url.searchParams.get("limit") ?? 40);
   if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 100) {
     throw new ApiError(400, "INVALID_LIMIT", "Limite de conversas inválido.");
   }
+  const mode = url.searchParams.get("mode") ?? "all";
+  const allowedModes = ["all", "bot", "human", "closed"] as const;
+  if (!allowedModes.includes(mode as (typeof allowedModes)[number])) {
+    throw new ApiError(400, "INVALID_CONVERSATION_MODE", "Filtro de conversas inválido.");
+  }
+  const search = (url.searchParams.get("q") ?? "").trim().slice(0, 100);
+  const cursor = url.searchParams.get("cursor") ?? "";
+  let cursorTime = 0;
+  let cursorId = "";
+  if (cursor) {
+    const separator = cursor.indexOf(":");
+    if (separator <= 0) throw new ApiError(400, "INVALID_CURSOR", "Cursor de conversas inválido.");
+    cursorTime = Number(cursor.slice(0, separator));
+    cursorId = cursor.slice(separator + 1);
+    if (!Number.isSafeInteger(cursorTime) || cursorTime < 0 || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(cursorId)) {
+      throw new ApiError(400, "INVALID_CURSOR", "Cursor de conversas inválido.");
+    }
+  }
+
+  const baseParams: unknown[] = [workspaceId];
+  const baseWhere = ["c.workspace_id = ?1"];
+  if (search) {
+    baseParams.push(search);
+    baseWhere.push(`(
+      instr(lower(coalesce(c.contact_name, '')), lower(?2)) > 0
+      OR instr(c.wa_contact_id, ?2) > 0
+      OR EXISTS (
+        SELECT 1 FROM messages search_messages
+        WHERE search_messages.workspace_id = c.workspace_id
+          AND search_messages.conversation_id = c.id
+          AND instr(lower(coalesce(search_messages.body, '')), lower(?2)) > 0
+      )
+    )`);
+  }
+
+  const rowParams = [...baseParams];
+  const rowWhere = [...baseWhere];
+  if (mode !== "all") {
+    rowParams.push(mode);
+    rowWhere.push(`c.mode = ?${rowParams.length}`);
+  }
+  if (cursor) {
+    rowParams.push(cursorTime, cursorTime, cursorId);
+    rowWhere.push(`(
+      max(coalesce(c.last_inbound_at, 0), c.updated_at) < ?${rowParams.length - 2}
+      OR (max(coalesce(c.last_inbound_at, 0), c.updated_at) = ?${rowParams.length - 1} AND c.id < ?${rowParams.length})
+    )`);
+  }
+  rowParams.push(requestedLimit + 1);
   const rows = (await db.prepare(
     `SELECT c.id, c.contact_name AS contactName, c.wa_contact_id AS contactId, c.mode,
       c.last_inbound_at AS lastInboundAt, c.window_expires_at AS windowExpiresAt,
-      c.opted_out_at AS optedOutAt,
-      c.updated_at AS updatedAt,
+      c.opted_out_at AS optedOutAt, c.last_read_at AS lastReadAt,
+      c.handoff_reason AS handoffReason, c.updated_at AS updatedAt,
+      max(coalesce(c.last_inbound_at, 0), c.updated_at) AS sortAt,
+      CASE WHEN c.last_inbound_at IS NOT NULL
+        AND (c.last_read_at IS NULL OR c.last_inbound_at > c.last_read_at) THEN 1 ELSE 0 END AS hasUnread,
       (SELECT CASE WHEN m.content_expires_at IS NULL OR m.content_expires_at > unixepoch() * 1000
          THEN m.body ELSE NULL END FROM messages m WHERE m.workspace_id = c.workspace_id
        AND m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastMessage,
@@ -1462,18 +1514,50 @@ async function listConversations(db: Database, workspaceId: string, url: URL): P
       l.stage AS qualificationStage, l.summary
      FROM conversations c LEFT JOIN lead_records l
        ON l.workspace_id = c.workspace_id AND l.conversation_id = c.id
-     WHERE c.workspace_id = ?1
-     ORDER BY max(coalesce(c.last_inbound_at, 0), c.updated_at) DESC LIMIT ?2`,
-  ).bind(workspaceId, requestedLimit).all<Record<string, unknown>>()).results;
-  return json({ conversations: rows });
+     WHERE ${rowWhere.join(" AND ")}
+     ORDER BY max(coalesce(c.last_inbound_at, 0), c.updated_at) DESC, c.id DESC LIMIT ?${rowParams.length}`,
+  ).bind(...rowParams).all<Record<string, unknown>>()).results;
+
+  const count = await db.prepare(
+    `SELECT count(*) AS total,
+      sum(CASE WHEN c.mode = 'bot' THEN 1 ELSE 0 END) AS bot,
+      sum(CASE WHEN c.mode = 'human' THEN 1 ELSE 0 END) AS human,
+      sum(CASE WHEN c.mode = 'closed' THEN 1 ELSE 0 END) AS closed
+     FROM conversations c
+     WHERE ${baseWhere.join(" AND ")}`,
+  ).bind(...baseParams).first<Record<string, unknown>>();
+
+  const hasMore = rows.length > requestedLimit;
+  const visibleRows = rows.slice(0, requestedLimit);
+  const nextCursor = hasMore && visibleRows.length
+    ? `${Number(visibleRows[visibleRows.length - 1].sortAt) || 0}:${String(visibleRows[visibleRows.length - 1].id)}`
+    : null;
+  return json({
+    conversations: visibleRows.map(({ hasUnread, ...row }) => ({
+      ...row,
+      hasUnread: Boolean(hasUnread),
+      canReply: row.mode === "human"
+        && row.optedOutAt === null
+        && row.lastInboundAt !== null
+        && isWithinCustomerServiceWindow(Number(row.lastInboundAt)),
+    })),
+    counts: {
+      all: Number(count?.total ?? 0),
+      bot: Number(count?.bot ?? 0),
+      human: Number(count?.human ?? 0),
+      closed: Number(count?.closed ?? 0),
+    },
+    nextCursor,
+  });
 }
 
 async function listMessages(db: Database, workspaceId: string, id: string): Promise<Response> {
   const conversation = await db.prepare(
     `SELECT id, contact_name AS contactName, wa_contact_id AS contactId, mode,
-      last_inbound_at AS lastInboundAt, window_expires_at AS windowExpiresAt,
-      opted_out_at AS optedOutAt
-     FROM conversations WHERE id = ?1 AND workspace_id = ?2`,
+       last_inbound_at AS lastInboundAt, window_expires_at AS windowExpiresAt,
+       opted_out_at AS optedOutAt, last_read_at AS lastReadAt,
+       handoff_reason AS handoffReason
+      FROM conversations WHERE id = ?1 AND workspace_id = ?2`,
   ).bind(id, workspaceId).first<Record<string, unknown>>();
   if (!conversation) throw new ApiError(404, "CONVERSATION_NOT_FOUND", "Conversa não encontrada.");
   const rows = (await db.prepare(
@@ -1497,6 +1581,26 @@ async function listMessages(db: Database, workspaceId: string, id: string): Prom
       mediaUrl: row.hasMedia ? `/api/media/message/${encodeURIComponent(String(row.id))}` : null,
     })),
   });
+}
+
+async function markConversationRead(
+  db: Database,
+  env: Env,
+  workspaceId: string,
+  id: string,
+): Promise<Response> {
+  const updatedAt = Date.now();
+  const result = await db.prepare(
+    `UPDATE conversations SET last_read_at = max(coalesce(last_read_at, 0), coalesce(last_inbound_at, ?3))
+     WHERE id = ?1 AND workspace_id = ?2`,
+  ).bind(id, workspaceId, updatedAt).run();
+  if (result.meta.changes !== 1) throw new ApiError(404, "CONVERSATION_NOT_FOUND", "Conversa não encontrada.");
+  const conversation = await db.prepare(
+    `SELECT id, last_read_at AS lastReadAt FROM conversations
+     WHERE id = ?1 AND workspace_id = ?2`,
+  ).bind(id, workspaceId).first<Record<string, unknown>>();
+  await notifyWorkspace(env, workspaceId, ["conversations"]);
+  return json({ conversation });
 }
 
 type HumanConversationRow = {
@@ -1698,7 +1802,9 @@ async function changeConversationMode(
   const auditId = crypto.randomUUID();
   const [updated] = await db.batch([
     db.prepare(
-      `UPDATE conversations SET mode = ?1, updated_at = unixepoch() * 1000
+      `UPDATE conversations SET mode = ?1,
+       handoff_reason = CASE WHEN ?1 = 'human' THEN 'manual' ELSE NULL END,
+       updated_at = unixepoch() * 1000
        WHERE id = ?2 AND workspace_id = ?3`,
     ).bind(mode, id, workspaceId),
     db.prepare(
@@ -1717,7 +1823,7 @@ async function changeConversationMode(
     throw new ApiError(409, "CONVERSATION_NOT_UPDATED", "A conversa não pôde ser atualizada.");
   }
   await notifyWorkspace(env, workspaceId, ["conversations", "messages"]);
-  return json({ conversation: { id, mode } });
+  return json({ conversation: { id, mode, handoffReason: mode === "human" ? "manual" : null } });
 }
 
 async function exportAccount(
@@ -1972,6 +2078,13 @@ export async function handlePrivateApi(request: Request, env: Env): Promise<Resp
       return request.method === "GET"
         ? await listConversations(db, context.workspace.id, url)
         : methodNotAllowed("GET");
+    }
+
+    const readConversationId = conversationId(path, "read");
+    if (readConversationId) {
+      return request.method === "POST"
+        ? await markConversationRead(db, env, context.workspace.id, readConversationId)
+        : methodNotAllowed("POST");
     }
 
     const messagesId = conversationId(path, "messages");

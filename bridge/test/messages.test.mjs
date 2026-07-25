@@ -25,12 +25,14 @@ test("normalizes text and ignores fromMe, groups and status", async () => {
   const socket = { signalRepository: { lidMapping: { getPNForLID: async () => null } } };
   const base = {
     key: { id: "ABC123", remoteJid: "5511999999999@s.whatsapp.net", fromMe: false },
+    pushName: "Maria Cliente",
     messageTimestamp: 1_784_761_200,
     message: { conversation: "  Olá  " },
   };
   assert.deepEqual(await normalizeIncomingMessage(socket, base, logger), {
     messageId: "ABC123",
     from: "5511999999999",
+    contactName: "Maria Cliente",
     timestamp: "2026-07-22T23:00:00.000Z",
     messageType: "text",
     text: "Olá",

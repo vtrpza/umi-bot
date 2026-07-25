@@ -46,6 +46,7 @@ export type MetaMessageEvent = IntegrationEvent & {
   timestamp: string;
   messageType: string;
   text: string | null;
+  contactName?: string;
   media: MetaMediaMetadata | null;
 };
 
@@ -202,6 +203,16 @@ export function normalizeMetaWebhook(
       const messages = Array.isArray(payload.messages) ? payload.messages : [];
       const statuses = Array.isArray(payload.statuses) ? payload.statuses : [];
       if (messages.length + statuses.length > 200) continue;
+      const contactNames = new Map<string, string>();
+      if (Array.isArray(payload.contacts)) {
+        for (const contact of payload.contacts) {
+          if (!isRecord(contact)) continue;
+          const waId = validId(contact.wa_id, PHONE, 20);
+          const profile = isRecord(contact.profile) ? contact.profile : null;
+          const name = profile ? boundedString(profile.name, 160) : null;
+          if (waId && name) contactNames.set(waId, name);
+        }
+      }
 
       for (const message of messages) {
         if (!isRecord(message)) continue;
@@ -216,6 +227,7 @@ export function normalizeMetaWebhook(
         const media = messageType === "image" || messageType === "audio"
           ? messageMedia(message, messageType)
           : null;
+        const contactName = contactNames.get(from);
         events.push({
           provider: "meta",
           eventKey: `meta:message:${messageId}`,
@@ -228,6 +240,7 @@ export function normalizeMetaWebhook(
           timestamp,
           messageType,
           text,
+          ...(contactName ? { contactName } : {}),
           media,
         });
       }
