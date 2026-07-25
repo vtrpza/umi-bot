@@ -23,7 +23,9 @@ test("automatic and human replies share provider dispatch", () => {
   assert.match(api, /SELECT id, provider, phone_number_id FROM whatsapp_connections/);
   assert.match(transport, /connection\.provider === "meta"/);
   assert.match(transport, /containerFetch/);
-  assert.match(transport, /AbortSignal\.timeout/);
+  assert.match(transport, /Promise\.race/);
+  assert.match(transport, /error\.name = "TimeoutError"/);
+  assert.doesNotMatch(transport, /signal: AbortSignal\.timeout/);
 });
 
 test("generic connection routes preserve legacy Meta endpoints", () => {

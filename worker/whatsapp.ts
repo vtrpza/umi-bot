@@ -42,11 +42,19 @@ function bridge(env: Env) {
 
 async function bridgeJson<T>(env: Env, path: string, init?: RequestInit, timeoutMs = 20_000): Promise<T> {
   let response: Response;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    response = await bridge(env).containerFetch(`http://container${path}`, {
-      ...init,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const request = bridge(env).containerFetch(`http://container${path}`, init);
+    response = await Promise.race([
+      request,
+      new Promise<Response>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new Error("Bridge request timed out");
+          error.name = "TimeoutError";
+          reject(error);
+        }, timeoutMs);
+      }),
+    ]);
   } catch (error) {
     console.error(JSON.stringify({
       event: "baileys_bridge_fetch_failed",
@@ -55,6 +63,8 @@ async function bridgeJson<T>(env: Env, path: string, init?: RequestInit, timeout
       message: error instanceof Error ? error.message.slice(0, 300) : "unknown",
     }));
     throw new WhatsAppTransportError("unknown");
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 300);
