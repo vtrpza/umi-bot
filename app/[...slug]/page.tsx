@@ -11,7 +11,7 @@ const pages: Record<string, PublicPageData> = {
     description: "Um agente, um número e uma franquia clara de respostas. Sem uso ilimitado escondido e sem cobrança automática por excedente.",
     sections: [
       { title: "O que todos os planos incluem", body: "Central de conversas, base de conhecimento, catálogo, até três perguntas de qualificação e transferência para atendimento humano.", points: ["Um proprietário, agente e número", "Texto, fotos cadastradas e entendimento de mídia compatível", "Suporte de segunda a sexta, 9h–18h BRT"] },
-      { title: "Como funciona o teste", body: "O teste começa somente após a conexão bem-sucedida do WhatsApp e termina em 14 dias ou 100 respostas, o que ocorrer primeiro." },
+      { title: "Como funciona o teste", body: "O teste começa somente após a conexão bem-sucedida do WhatsApp e termina em 14 dias ou 100 respostas de IA, o que ocorrer primeiro." },
       { title: "Limites sem surpresa", body: "A Umi avisa em 80% e 100% da franquia. No limite, novas respostas automáticas pausam e a conversa pode seguir com uma pessoa." },
       { title: "Setup assistido opcional", body: "A implantação acompanhada custa R$ 490. Para os dez primeiros pilotos, o setup é gratuito em troca de feedback; depoimentos só são publicados com consentimento." },
     ],
@@ -185,9 +185,9 @@ export default async function MarketingRoute({ params }: RouteProps) {
   return (
     <PublicPage page={page}>
        {page.path === "/precos" ? <section className="pricing-grid pricing-grid-page" aria-label="Planos Umi">
-         <article><span className="plan-name">Essencial</span><h3><small>R$</small>196,68<em>/mês</em></h3><p>600 respostas de IA</p><ul><li>10 arquivos · 25 MB</li><li>Suporte em até 2 dias úteis</li><li>Anual: R$ 1.966,80</li></ul><Link className="button button-secondary" href="/login">Participar do piloto</Link></article>
-         <article className="plan-featured"><span className="plan-name">Pro</span><h3><small>R$</small>394,68<em>/mês</em></h3><p>1.500 respostas de IA</p><ul><li>50 arquivos · 100 MB</li><li>Revisão de lançamento</li><li>Anual: R$ 3.946,80</li></ul><Link className="button button-primary" href="/login">Participar do piloto</Link></article>
-         <article><span className="plan-name">Escala</span><h3><small>R$</small>790,68<em>/mês</em></h3><p>3.000 respostas de IA</p><ul><li>100 arquivos · 250 MB</li><li>Suporte prioritário</li><li>Anual: R$ 7.906,80</li></ul><Link className="button button-secondary" href="/login">Participar do piloto</Link></article>
+         <article><span className="plan-name">Essencial</span><h3><small>R$</small>196,68<em>/mês</em></h3><p>600 respostas de IA</p><ul><li>10 arquivos · 25 MB</li><li>Suporte em até 2 dias úteis</li><li>Anual: R$ 1.966,80</li></ul><Link className="button button-secondary" href="/login">Criar meu chatbot</Link></article>
+         <article className="plan-featured"><span className="plan-name">Pro</span><h3><small>R$</small>394,68<em>/mês</em></h3><p>1.500 respostas de IA</p><ul><li>50 arquivos · 100 MB</li><li>Revisão de lançamento</li><li>Anual: R$ 3.946,80</li></ul><Link className="button button-primary" href="/login">Criar meu chatbot</Link></article>
+         <article><span className="plan-name">Escala</span><h3><small>R$</small>790,68<em>/mês</em></h3><p>3.000 respostas de IA</p><ul><li>100 arquivos · 250 MB</li><li>Suporte prioritário</li><li>Anual: R$ 7.906,80</li></ul><Link className="button button-secondary" href="/login">Criar meu chatbot</Link></article>
       </section> : null}
     </PublicPage>
   );

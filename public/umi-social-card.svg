@@ -1,25 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" fill="none">
-  <rect width="1200" height="630" fill="#DCEEE9"/>
-  <circle cx="1010" cy="70" r="240" fill="#EDF7F3"/>
-  <path d="M705 130C705 105 725 85 750 85H1010C1040 85 1065 110 1065 140V260C1065 292 1039 318 1007 318H802C733 318 677 374 677 443V500" stroke="#123F3B" stroke-width="6" stroke-linecap="round"/>
-  <path d="M676 444V500" stroke="#E7775F" stroke-width="6" stroke-linecap="round"/>
-  <circle cx="705" cy="130" r="13" fill="#FCFFFD" stroke="#123F3B" stroke-width="5"/>
-  <circle cx="1065" cy="205" r="13" fill="#FCFFFD" stroke="#123F3B" stroke-width="5"/>
-  <circle cx="676" cy="500" r="16" fill="#E7775F"/>
-  <rect x="748" y="92" width="190" height="82" rx="5" fill="#123F3B"/>
-  <text x="770" y="122" fill="#A5C4BD" font-family="monospace" font-size="13" letter-spacing="1.5">CLIENTE</text>
-  <text x="770" y="151" fill="#FCFFFD" font-family="Arial, sans-serif" font-size="19">Preciso de ajuda.</text>
-  <rect x="831" y="235" width="200" height="82" rx="5" fill="#FFF7D7" stroke="#123F3B" stroke-opacity=".16"/>
-  <text x="850" y="265" fill="#1E5D55" font-family="monospace" font-size="12" letter-spacing="1">FONTE CONSULTADA</text>
-  <text x="850" y="293" fill="#123F3B" font-family="Arial, sans-serif" font-size="17">FAQ do negócio</text>
-  <rect x="725" y="360" width="248" height="98" rx="5" fill="#FCFFFD" stroke="#123F3B" stroke-opacity=".18"/>
-  <text x="746" y="389" fill="#1E5D55" font-family="monospace" font-size="12" letter-spacing="1">AGENTE · RESPOSTA</text>
-  <text x="746" y="420" fill="#172B29" font-family="Arial, sans-serif" font-size="17">Uma pergunta por vez.</text>
-  <text x="746" y="443" fill="#58706B" font-family="monospace" font-size="11">QUALIFICAÇÃO · 1 DE 3</text>
-  <text x="74" y="104" fill="#123F3B" font-family="Arial, sans-serif" font-size="38" font-weight="700">umi</text>
-  <circle cx="62" cy="91" r="13" fill="#E7775F"/>
-  <text x="74" y="207" fill="#123F3B" font-family="Arial, sans-serif" font-size="66" font-weight="700">A Umi responde</text>
-  <text x="74" y="280" fill="#E7775F" font-family="Arial, sans-serif" font-size="66" font-weight="700">primeiro.</text>
-  <text x="78" y="352" fill="#58706B" font-family="Arial, sans-serif" font-size="25">Você assume quando a conversa pede uma pessoa.</text>
-  <text x="78" y="552" fill="#496860" font-family="monospace" font-size="13" letter-spacing="1.6">PILOTO ASSISTIDO · IA NO WHATSAPP · CONTROLE HUMANO</text>
+  <rect width="1200" height="630" fill="#EAF3EF"/>
+  <rect x="24" y="24" width="1152" height="550" rx="44" fill="#F07A62"/>
+  <path d="M24 530H102L24 606V530Z" fill="#F07A62"/>
+  <text x="72" y="92" fill="#113D38" font-family="Arial, sans-serif" font-size="30" font-weight="700">umi</text>
+  <text x="72" y="196" fill="#113D38" font-family="Arial, sans-serif" font-size="70" font-weight="700">Seu chatbot</text>
+  <text x="72" y="273" fill="#113D38" font-family="Arial, sans-serif" font-size="70" font-weight="700">no WhatsApp.</text>
+  <text x="72" y="360" fill="#113D38" font-family="Arial, sans-serif" font-size="70" font-weight="700">Pronto em</text>
+  <text x="72" y="437" fill="#113D38" font-family="Arial, sans-serif" font-size="70" font-weight="700">poucos cliques.</text>
+  <text x="76" y="520" fill="#3F241F" font-family="monospace" font-size="15" letter-spacing="1.1">ATÉ 14 DIAS OU 100 RESPOSTAS DE IA  ·  SEM CARTÃO</text>
+  <circle cx="957" cy="189" r="168" stroke="#113D38" stroke-opacity=".18" stroke-width="2"/>
+  <rect x="760" y="102" width="350" height="116" rx="26" fill="#B8CEFF"/>
+  <text x="786" y="137" fill="#405477" font-family="monospace" font-size="12" letter-spacing="1">CLIENTE · 11:42</text>
+  <text x="786" y="177" fill="#113D38" font-family="Arial, sans-serif" font-size="20">Vocês entregam no Centro?</text>
+  <rect x="700" y="267" width="410" height="172" rx="26" fill="#113D38"/>
+  <text x="728" y="306" fill="#B8D0CA" font-family="monospace" font-size="12" letter-spacing="1">UMI</text>
+  <text x="728" y="350" fill="#FFFFFF" font-family="Arial, sans-serif" font-size="20">Sim. O frete custa R$ 12.</text>
+  <text x="728" y="382" fill="#FFFFFF" font-family="Arial, sans-serif" font-size="20">Quer receber ainda hoje?</text>
+  <text x="728" y="418" fill="#9EC0B9" font-family="monospace" font-size="11">11:42 · ENVIADO</text>
+  <rect x="824" y="466" width="286" height="57" rx="18" fill="#FFFFFF"/>
+  <circle cx="851" cy="494" r="6" fill="#5BA070"/>
+  <text x="870" y="500" fill="#113D38" font-family="Arial, sans-serif" font-size="16" font-weight="700">chatbot ativo</text>
 </svg>

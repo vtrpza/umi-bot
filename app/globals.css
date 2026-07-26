@@ -3899,7 +3899,7 @@ h3 {
 
 .public-cta p {
   margin: 13px 0 0;
-  color: var(--muted);
+  color: #355b56;
   font-size: 11px;
 }
 
@@ -3921,7 +3921,7 @@ h3 {
   display: grid;
   place-items: center;
   padding: 88px 20px 40px;
-  background: radial-gradient(circle at 75% 20%, #dce9df 0, transparent 32%), var(--cream);
+  background: #eaf3ef;
 }
 
 .login-brand {
@@ -3932,11 +3932,15 @@ h3 {
 
 .login-card {
   width: min(100%, 480px);
-  border: 1px solid rgba(18, 63, 59, 0.13);
-  border-radius: 22px;
+  border: 0;
+  border-radius: 32px 32px 32px 7px;
   padding: 42px;
-  background: var(--paper);
-  box-shadow: var(--shadow);
+  background: #f07a62;
+  box-shadow: 0 24px 70px rgba(92, 42, 33, 0.16);
+}
+
+.login-card .section-kicker {
+  color: #3f241f;
 }
 
 .login-card h1 {
@@ -3947,7 +3951,7 @@ h3 {
 
 .login-card > p:not(.inline-error) {
   margin-bottom: 28px;
-  color: var(--muted);
+  color: #3f241f;
   font-size: 14px;
   line-height: 1.6;
 }
@@ -3959,8 +3963,8 @@ h3 {
   align-items: center;
   justify-content: center;
   gap: 12px;
-  border: 1px solid #cfd8d3;
-  border-radius: 11px;
+  border: 1px solid rgba(18, 63, 59, 0.14);
+  border-radius: 999px;
   background: var(--white);
   color: var(--teal);
   font-size: 14px;
@@ -3968,8 +3972,8 @@ h3 {
 }
 
 .google-button:hover:not(:disabled) {
-  border-color: #9fb2a8;
-  background: #f7f9f5;
+  border-color: var(--teal);
+  background: #f7faf8;
 }
 
 .google-button:disabled {
@@ -3990,15 +3994,20 @@ h3 {
 .login-card > small {
   display: block;
   margin-top: 20px;
-  color: var(--muted);
+  color: #3f241f;
   font-size: 10px;
   line-height: 1.55;
   text-align: center;
 }
 
 .login-card > small a {
-  color: var(--teal-2);
+  color: #4d2721;
   text-decoration: underline;
+}
+
+.login-page a:focus-visible,
+.login-page button:focus-visible {
+  outline-color: #113d38;
 }
 
 @keyframes message-in {

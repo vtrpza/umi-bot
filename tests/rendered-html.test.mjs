@@ -68,14 +68,15 @@ test("renderiza a landing comercial e os headers de segurança", async () => {
 
   const html = await response.text();
   assert.match(html, /<html lang="pt-BR">/i);
-  assert.match(html, /<title>IA no WhatsApp com controle humano \| Umi<\/title>/i);
-  assert.match(html, /A Umi responde primeiro/);
-  assert.match(html, /Participar do piloto/);
-  assert.match(html, /Piloto assistido/);
-  assert.match(html, /cinco passos/);
-  assert.match(html, /fila humana/);
+  assert.match(html, /<title>Chatbot para WhatsApp em poucos cliques \| Umi<\/title>/i);
+  assert.match(html, /Seu chatbot no WhatsApp/);
+  assert.match(html, /Criar meu chatbot/);
+  assert.match(html, /Teste por até 14 dias ou 100 respostas de IA/);
+  assert.match(html, /Do zero à primeira resposta/);
+  assert.match(html, /Pergunta repetida não precisa virar trabalho repetido/);
   assert.match(html, /R\$<\/small><strong>394,68<\/strong>/);
-  assert.doesNotMatch(html, /Criar meu agente grátis|Mais escolhido|integração oficial|responde com voz|responde em áudio|voz de IA|fontes aprovadas|API oficial da Meta|WhatsApp oficial|homologa(?:ção|cao)|Baileys|WhatsApp em breve|consultar_agenda|Clínica Aurora|react-loading-skeleton/i);
+  assert.match(html, /umi-social-card\.png/);
+  assert.doesNotMatch(html, /Participar do piloto|Piloto assistido|Criar meu agente grátis|Mais escolhido|integração oficial|responde com voz|responde em áudio|voz de IA|fontes aprovadas|API oficial da Meta|WhatsApp oficial|homologa(?:ção|cao)|Baileys|WhatsApp em breve|consultar_agenda|Clínica Aurora|react-loading-skeleton/i);
 });
 
 test("publica preços, páginas SEO, robots, sitemap e manifest", async () => {
@@ -93,7 +94,11 @@ test("publica preços, páginas SEO, robots, sitemap e manifest", async () => {
   ]) {
     const response = await render(path);
     assert.equal(response.status, 200, path);
-    assert.match(await response.text(), /<h1>/, path);
+    const html = await response.text();
+    assert.match(html, /<h1>/, path);
+    assert.match(html, /name="twitter:card" content="summary_large_image"/, path);
+    assert.match(html, /name="twitter:title" content="[^"]+ \| Umi"/, path);
+    assert.match(html, /umi-social-card\.png/, path);
   }
 
   const legacyWhatsapp = await render("/whatsapp-api-oficial");
@@ -187,4 +192,5 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
   await access(new URL("public/favicon.ico", root));
   await access(new URL("public/umi-mark.png", root));
   await access(new URL("public/umi-social-card.svg", root));
+  await access(new URL("public/umi-social-card.png", root));
 });
