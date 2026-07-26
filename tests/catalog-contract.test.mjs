@@ -14,6 +14,7 @@ test("criação de produto é idempotente e atualização usa compare-and-swap",
   assert.match(api, /`catalog-product-created:\$\{id\}`/);
   assert.match(api, /'media\.cleanup\.pending'/);
   assert.match(api, /completeMediaCleanup/);
+  assert.match(api, /SELECT 1 AS found FROM products WHERE workspace_id = \?1 AND image_key = \?2/);
 });
 
 test("mídia é preservada antes de handoff e a retenção drena lotes", () => {
@@ -32,8 +33,16 @@ test("mídia é preservada antes de handoff e a retenção drena lotes", () => {
 });
 
 test("resposta de catálogo descarta texto livre e relê dados confirmados", () => {
-  assert.match(router, /if \(result\.decision\.productIds\.length && !products\.length\)[\s\S]*catalog_selection_stale/);
-  assert.match(router, /let replyText = products\.length[\s\S]*dados confirmados deste item/);
+  assert.match(router, /if \(result\.decision\.productIds\.length && products\.length !== result\.decision\.productIds\.length\)[\s\S]*catalog_selection_stale/);
+  assert.match(router, /catalog_image_missing[\s\S]*sendWhatsAppReply\(db, env, event, row, fallbackText, "catalog-fallback"\)/);
+  assert.match(router, /suffix \? `out:\$\{row\.message_id\}:\$\{suffix\}`/);
+  assert.match(router, /fallbackId[\s\S]*\["sent", "delivered", "read"\]\.includes\(fallbackStatus/);
+  assert.match(router, /row\.disclosure_sent_at === null[\s\S]*"catalog-disclosure"[\s\S]*row\.disclosure_sent_at = Date\.now\(\)/);
+  assert.match(router, /hasWhatsAppMediaSignature\(signature, file\.type\)/);
+  assert.match(router, /current\.length !== products\.length/);
+  assert.match(router, /products\.length !== result\.decision\.productIds\.length/);
+  assert.match(router, /if \(products\.length\) \{[\s\S]*sendCatalogReplies\(db, env, event, row, products\)/);
+  assert.doesNotMatch(router, /Aqui estão os dados confirmados deste item/);
   assert.match(api, /const latestCatalog = await catalogRows/);
-  assert.match(api, /result\.decision\.replyText = \[[\s\S]*dados confirmados deste item/);
+  assert.match(api, /result\.decision\.replyText = products\.map\(productTestLine\)\.join/);
 });

@@ -400,7 +400,11 @@ function optionalPrivacyUrl(value: unknown): string | null {
   if (url.username || url.password || (url.protocol !== "https:" && !local)) {
     throw new ApiError(400, "INVALID_AGENT", "A URL de privacidade precisa usar HTTPS.");
   }
-  return url.toString();
+  const normalized = url.toString();
+  if (normalized.length > 2_048) {
+    throw new ApiError(400, "INVALID_AGENT", "URL de privacidade inválida.");
+  }
+  return normalized;
 }
 
 function routePath(url: URL): string {
@@ -1172,7 +1176,10 @@ async function completeMediaCleanup(
   key: string,
 ): Promise<void> {
   try {
-    await bucket.delete(key);
+    const referenced = await db.prepare(
+      "SELECT 1 AS found FROM products WHERE workspace_id = ?1 AND image_key = ?2 LIMIT 1",
+    ).bind(workspaceId, key).first<number>("found");
+    if (!referenced) await bucket.delete(key);
     await db.prepare(
       "DELETE FROM audit_events WHERE id = ?1 AND workspace_id = ?2 AND kind = 'media.cleanup.pending'",
     ).bind(cleanupId, workspaceId).run();
@@ -1195,11 +1202,8 @@ async function deferMediaCleanup(
     ).bind(cleanupId, workspaceId, JSON.stringify({ key })).run();
     await completeMediaCleanup(db, bucket, workspaceId, cleanupId, key);
   } catch {
-    try {
-      await bucket.delete(key);
-    } catch {
-      console.error(JSON.stringify({ event: "product_image_rollback_cleanup_failed" }));
-    }
+    // Preserve the object when D1 cannot confirm that no product references it.
+    console.error(JSON.stringify({ event: "product_image_cleanup_deferred" }));
   }
 }
 
@@ -1577,12 +1581,7 @@ async function testAgent(
       return product ? [product] : [];
     }).slice(0, 3);
     if (products.length) {
-      result.decision.replyText = [
-        products.length === 1
-          ? "Aqui estão os dados confirmados deste item:"
-          : "Separei estas opções com dados confirmados do catálogo:",
-        products.map(productTestLine).join("\n"),
-      ].join("\n\n");
+      result.decision.replyText = products.map(productTestLine).join("\n\n");
     } else {
       result.decision.action = "handoff";
       result.decision.replyText = null;

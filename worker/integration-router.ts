@@ -533,12 +533,19 @@ function brl(cents: number): string {
 
 function productCaption(product: CatalogRow): string {
   const options = parseProductOptions(product.options_json);
+  const visibleOptions = options.slice(0, 3);
   return [
     product.name,
     brl(product.price_cents),
     product.available ? "Disponível agora" : "Indisponível no momento",
-    options.length ? `Opções: ${options.join(", ")}` : null,
-  ].filter(Boolean).join("\n").slice(0, 1_024);
+    visibleOptions.length
+      ? `Opções: ${visibleOptions.join(", ")}${options.length > visibleOptions.length ? ` (+${options.length - visibleOptions.length})` : ""}`
+      : null,
+  ].filter(Boolean).join("\n");
+}
+
+function agentDisclosure(env: Env, row: InboundRow): string {
+  return `Sou o assistente virtual da ${row.company_name}, operado com IA. Posso errar. Não envie senhas ou dados de cartão. Digite HUMANO para falar com uma pessoa. Privacidade: ${row.privacy_url ?? new URL("/privacidade", required(env, "APP_BASE_URL")).toString()}`;
 }
 
 async function blobDataUrl(file: Blob): Promise<string> {
@@ -2364,6 +2371,7 @@ async function saveLead(
   stage: "new" | "collecting" | "qualified" | "handoff",
   captured: Array<{ questionId: string; value: string }>,
   summary: string | null,
+  preserveStage = false,
 ): Promise<void> {
   const answerText = await db.prepare(
     `SELECT answers FROM lead_records WHERE workspace_id = ?1 AND conversation_id = ?2`,
@@ -2382,10 +2390,14 @@ async function saveLead(
     `INSERT INTO lead_records (id, workspace_id, conversation_id, stage, answers, summary)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
      ON CONFLICT(workspace_id, conversation_id) DO UPDATE SET
-       stage = excluded.stage, answers = excluded.answers,
+       stage = CASE WHEN ?7 THEN lead_records.stage ELSE excluded.stage END,
+       answers = excluded.answers,
        summary = coalesce(excluded.summary, lead_records.summary),
        updated_at = unixepoch() * 1000`,
-  ).bind(crypto.randomUUID(), workspaceId, row.conversation_id, stage, JSON.stringify(answers), summary).run();
+  ).bind(
+    crypto.randomUUID(), workspaceId, row.conversation_id, stage, JSON.stringify(answers), summary,
+    preserveStage ? 1 : 0,
+  ).run();
 }
 
 async function sendWhatsAppReply(
@@ -2394,12 +2406,13 @@ async function sendWhatsAppReply(
   event: IntegrationEvent,
   row: InboundRow,
   text: string,
+  suffix?: string,
 ): Promise<boolean> {
   const disclosure = row.disclosure_sent_at === null
-    ? `Sou o assistente virtual da ${row.company_name}, operado com IA. Posso errar. Não envie senhas ou dados de cartão. Digite HUMANO para falar com uma pessoa. Privacidade: ${row.privacy_url ?? new URL("/privacidade", required(env, "APP_BASE_URL")).toString()}\n\n`
+    ? `${agentDisclosure(env, row)}\n\n`
     : "";
   const body = `${disclosure}${text}`.slice(0, 4_096);
-  const localId = `out:${event.entityId}`;
+  const localId = suffix ? `out:${row.message_id}:${suffix}` : `out:${event.entityId}`;
   const inserted = await db.prepare(
     `INSERT INTO messages
        (id, workspace_id, conversation_id, direction, type, body, status, content_expires_at)
@@ -2675,16 +2688,17 @@ async function sendWhatsAppMediaReply(
   }
 
   try {
+    const sentAt = Date.now();
     await db.batch([
       db.prepare(
         `UPDATE messages SET meta_message_id = ?1, provider_media_id = ?2, status = 'sent',
-         provider_timestamp = ?3, updated_at = ?3 WHERE id = ?4 AND status = 'pending'`,
-      ).bind(sent.messageId, sent.mediaId, Date.now(), localId),
+          provider_timestamp = ?3, updated_at = ?3 WHERE id = ?4 AND status = 'pending'`,
+      ).bind(sent.messageId, sent.mediaId, sentAt, localId),
       db.prepare(
         `UPDATE conversations SET audio_disclosure_sent_at = CASE
            WHEN ?1 = 1 THEN coalesce(audio_disclosure_sent_at, ?2) ELSE audio_disclosure_sent_at END,
          updated_at = unixepoch() * 1000 WHERE id = ?3 AND workspace_id = ?4`,
-      ).bind(input.markAudioDisclosure ? 1 : 0, Date.now(), row.conversation_id, event.workspaceId),
+      ).bind(input.markAudioDisclosure ? 1 : 0, sentAt, row.conversation_id, event.workspaceId),
     ]);
   } catch {
     console.error(JSON.stringify({ event: "agent_media_persistence_unknown" }));
@@ -2700,7 +2714,20 @@ async function sendWhatsAppMediaReply(
     ]);
     return false;
   }
-  await addUsageOnce(db, event.workspaceId!, `usage-whatsapp:${event.entityId}:${input.suffix}`, { meta: 1 });
+  const accounting = await Promise.allSettled([
+    addUsageOnce(db, event.workspaceId!, `usage-whatsapp:${event.entityId}:${input.suffix}`, { meta: 1 }),
+    recordAudit(
+      db,
+      event.workspaceId!,
+      "agent.first_response",
+      {},
+      null,
+      `first-response:${event.workspaceId}`,
+    ),
+  ]);
+  if (accounting.some((result) => result.status === "rejected")) {
+    console.error(JSON.stringify({ event: "agent_post_send_accounting_failed" }));
+  }
   return true;
 }
 
@@ -2833,41 +2860,108 @@ async function sendCatalogReplies(
   event: IntegrationEvent,
   row: InboundRow,
   products: CatalogRow[],
-): Promise<void> {
-  if (!products.length) return;
-  if (!env.MEDIA) throw new AuthConfigurationError("O binding R2 MEDIA não está configurado.");
+): Promise<boolean> {
+  if (!products.length) return false;
+  const fallbackId = `out:${row.message_id}:catalog-fallback`;
+  const fallbackStatus = await db.prepare(
+    "SELECT status FROM messages WHERE id = ?1 AND workspace_id = ?2 LIMIT 1",
+  ).bind(fallbackId, event.workspaceId).first<string>("status");
+  if (["sent", "delivered", "read"].includes(fallbackStatus ?? "")) return true;
+  const current: CatalogRow[] = [];
   for (const selected of products) {
     const product = await db.prepare(
       `SELECT id, sku, name, description, price_cents, currency, options_json, available,
          image_key, image_media_type FROM products
        WHERE id = ?1 AND workspace_id = ?2 LIMIT 1`,
     ).bind(selected.id, event.workspaceId).first<CatalogRow>();
-    if (!product) continue;
-    const extension = product.image_media_type === "image/png" ? "png" : "jpg";
-    const messageMediaKey = `workspace/${event.workspaceId}/messages/${row.message_id}/outbound-product-${product.id}.${extension}`;
-    const existingCopy = await env.MEDIA.get(messageMediaKey);
-    let file: Blob;
-    if (existingCopy) {
-      file = new Blob([await existingCopy.arrayBuffer()], { type: product.image_media_type });
-    } else {
-      const object = await env.MEDIA.get(product.image_key);
-      if (!object) throw new Error("product_image_missing");
-      const bytes = await object.arrayBuffer();
-      file = new Blob([bytes], { type: product.image_media_type });
-      await env.MEDIA.put(messageMediaKey, bytes, {
-        httpMetadata: { contentType: product.image_media_type },
-        customMetadata: { source: "catalog", productId: product.id },
-      });
+    if (product) current.push(product);
+  }
+  if (current.length !== products.length) return false;
+  const visualNotice = row.message_type === "image"
+    ? "Usei sua foto apenas como referência visual. Estas são opções parecidas do catálogo:"
+    : null;
+  const fallbackText = [visualNotice, ...current.map(productCaption)].filter(Boolean).join("\n\n");
+  if (fallbackStatus || !env.MEDIA) {
+    await sendWhatsAppReply(db, env, event, row, fallbackText, "catalog-fallback");
+    return true;
+  }
+  if (row.disclosure_sent_at === null) {
+    const disclosed = await sendWhatsAppReply(db, env, event, row, "", "catalog-disclosure");
+    if (!disclosed) return true;
+    row.disclosure_sent_at = Date.now();
+  }
+  const prepared: Array<{
+    product: CatalogRow;
+    file: Blob;
+    messageMediaKey: string;
+    copyBytes: ArrayBuffer | null;
+  }> = [];
+  try {
+    for (const product of current) {
+      const extension = product.image_media_type === "image/png" ? "png" : "jpg";
+      const messageMediaKey = `workspace/${event.workspaceId}/messages/${row.message_id}/outbound-product-${product.id}.${extension}`;
+      const existingCopy = await env.MEDIA.get(messageMediaKey);
+      let file: Blob;
+      let copyBytes: ArrayBuffer | null = null;
+      if (existingCopy) {
+        file = new Blob([await existingCopy.arrayBuffer()], { type: product.image_media_type });
+      } else {
+        const object = await env.MEDIA.get(product.image_key);
+        if (!object) {
+          console.warn(JSON.stringify({ event: "catalog_image_missing" }));
+          await sendWhatsAppReply(db, env, event, row, fallbackText, "catalog-fallback");
+          return true;
+        }
+        copyBytes = await object.arrayBuffer();
+        file = new Blob([copyBytes], { type: product.image_media_type });
+      }
+      const limit = whatsAppMediaLimit("image", file.type);
+      const signature = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+      if (!limit || file.size > limit || !hasWhatsAppMediaSignature(signature, file.type)) {
+        console.warn(JSON.stringify({ event: "catalog_image_invalid" }));
+        await sendWhatsAppReply(db, env, event, row, fallbackText, "catalog-fallback");
+        return true;
+      }
+      prepared.push({ product, file, messageMediaKey, copyBytes });
+    }
+  } catch (error) {
+    console.error(JSON.stringify({
+      event: "catalog_image_read_failed",
+      name: error instanceof Error ? error.name : "unknown",
+    }));
+    await sendWhatsAppReply(db, env, event, row, fallbackText, "catalog-fallback");
+    return true;
+  }
+  for (const [index, { product, file, messageMediaKey, copyBytes }] of prepared.entries()) {
+    if (copyBytes) {
+      try {
+        await env.MEDIA.put(messageMediaKey, copyBytes, {
+          httpMetadata: { contentType: product.image_media_type },
+          customMetadata: { source: "catalog", productId: product.id },
+        });
+      } catch (error) {
+        console.error(JSON.stringify({
+          event: "catalog_image_copy_failed",
+          name: error instanceof Error ? error.name : "unknown",
+        }));
+        const remainingText = [
+          index === 0 ? visualNotice : null,
+          ...prepared.slice(index).map((item) => productCaption(item.product)),
+        ].filter(Boolean).join("\n\n");
+        await sendWhatsAppReply(db, env, event, row, remainingText, "catalog-fallback");
+        return true;
+      }
     }
     let sent: boolean;
     try {
+      const caption = [index === 0 ? visualNotice : null, productCaption(product)].filter(Boolean).join("\n\n");
       sent = await sendWhatsAppMediaReply(db, env, event, row, {
         suffix: `product:${product.id}`,
         type: "image",
         body: productCaption(product),
         file,
         mediaKey: messageMediaKey,
-        caption: productCaption(product),
+        caption,
         ephemeralMedia: true,
       });
     } catch (error) {
@@ -2877,8 +2971,9 @@ async function sendCatalogReplies(
       if (!persisted) await env.MEDIA.delete(messageMediaKey);
       throw error;
     }
-    if (!sent) return;
+    if (!sent) return true;
   }
+  return true;
 }
 
 async function sendAudioReply(
@@ -3224,6 +3319,7 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
     result.decision.qualificationStage,
     result.decision.capturedAnswers,
     result.decision.summary,
+    result.model === "catalog",
   );
   if (result.decision.action === "handoff") {
     await automaticHandoff(db, event.workspaceId!, row.conversation_id, result.decision.reasonCode, event.entityId);
@@ -3231,17 +3327,17 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
     await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
   } else {
     const products = await currentSelectedProducts(db, event.workspaceId!, result.decision.productIds);
-    if (result.decision.productIds.length && !products.length) {
+    if (result.decision.productIds.length && products.length !== result.decision.productIds.length) {
       await automaticHandoff(db, event.workspaceId!, row.conversation_id, "catalog_selection_stale", event.entityId);
       return;
     }
-    let replyText = products.length
-      ? products.length === 1
-        ? "Aqui estão os dados confirmados deste item:"
-        : "Separei estas opções com dados confirmados do catálogo:"
-      : result.decision.replyText;
-    if (row.message_type === "image" && products.length) {
-      replyText = `Usei sua foto apenas como referência visual. Estas são opções parecidas do catálogo:\n\n${replyText}`;
+    const replyText = result.decision.replyText;
+    if (products.length) {
+      const sent = await sendCatalogReplies(db, env, event, row, products);
+      if (!sent) {
+        await automaticHandoff(db, event.workspaceId!, row.conversation_id, "catalog_selection_stale", event.entityId);
+      }
+      return;
     }
     if (!replyText) {
       await automaticHandoff(db, event.workspaceId!, row.conversation_id, "empty_agent_reply", event.entityId);
@@ -3250,8 +3346,7 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
     // ponytail: audio replies disabled — Meta media send postponed. Always text for now.
     // Re-enable: restore the asAudio ternary below (message_type === "audio"
     //   || explicitlyRequestsAudio(row.body) || result.decision.replyAsAudio).
-    const sent = await sendWhatsAppReply(db, env, event, row, replyText);
-    if (sent) await sendCatalogReplies(db, env, event, row, products);
+    await sendWhatsAppReply(db, env, event, row, replyText);
   }
 }
 
@@ -3769,7 +3864,10 @@ async function cleanupPendingProductMedia(db: Database, env: Env): Promise<void>
       continue;
     }
     try {
-      await env.MEDIA.delete(key);
+      const referenced = await db.prepare(
+        "SELECT 1 AS found FROM products WHERE workspace_id = ?1 AND image_key = ?2 LIMIT 1",
+      ).bind(row.workspace_id, key).first<number>("found");
+      if (!referenced) await env.MEDIA.delete(key);
       await db.prepare(
         "DELETE FROM audit_events WHERE id = ?1 AND workspace_id = ?2 AND kind = 'media.cleanup.pending'",
       ).bind(row.id, row.workspace_id).run();

@@ -168,6 +168,47 @@ test("gera decisão estruturada, privada e limitada", { concurrency: false }, as
   }
 });
 
+test("lista produtos disponíveis sem delegar a decisão ao modelo", { concurrency: false }, async () => {
+  const originalFetch = globalThis.fetch;
+  let moderationCalls = 0;
+  let responseCalls = 0;
+  globalThis.fetch = async (input) => {
+    if (String(input).endsWith("/moderations")) {
+      moderationCalls += 1;
+      return Response.json({ results: [{ flagged: false }] });
+    }
+    responseCalls += 1;
+    throw new Error("A consulta de catálogo não deveria chamar o modelo.");
+  };
+  try {
+    for (const text of ["Quais estão disponíveis?", "Quais produtos estão disponíveis?"]) {
+      const result = await runAgentDecision(env, {
+        agent,
+        messages: [{ role: "user", text }],
+        catalog: [{
+          id: "only-product",
+          sku: null,
+          name: "Conjunto feminino",
+          description: null,
+          priceCents: 12990,
+          currency: "BRL",
+          options: [],
+          available: true,
+        }],
+        safetyIdentity: "contact",
+      });
+      assert.equal(result.decision.action, "reply");
+      assert.deepEqual(result.decision.productIds, ["only-product"]);
+      assert.equal(result.decision.reasonCode, "catalog_availability");
+      assert.equal(result.model, "catalog");
+    }
+    assert.equal(moderationCalls, 2);
+    assert.equal(responseCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("envia imagem moderada e só libera indisponível em consulta direta", { concurrency: false }, async () => {
   const originalFetch = globalThis.fetch;
   const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -239,6 +280,7 @@ test("envia imagem moderada e só libera indisponível em consulta direta", { co
       detail: "low",
     });
     assert.match(responseBody.instructions, /backend relê os IDs/);
+    assert.match(responseBody.instructions, /fora do catálogo/);
     assert.match(responseBody.instructions, /VEST-AZ-M/);
 
     const direct = await runAgentDecision(env, {
