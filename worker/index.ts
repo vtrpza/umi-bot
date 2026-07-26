@@ -33,12 +33,31 @@ function rejectsCrossSiteMutation(request: Request, env: Env): boolean {
   return Boolean(origin && origin !== configuredOrigin(request, env));
 }
 
+function pagePath(path: string): string {
+  return path.endsWith(".rsc") ? path.slice(0, -4) : path;
+}
+
 function isPrivateAppPath(path: string): boolean {
-  return path === "/app" || (path.startsWith("/app/") && !/\.[a-z0-9]+$/iu.test(path));
+  const page = pagePath(path);
+  return page === "/app" || page.startsWith("/app/");
 }
 
 function isAdminAppPath(path: string): boolean {
-  return path === "/app/admin" || path.startsWith("/app/admin/");
+  const page = pagePath(path);
+  return page === "/app/admin" || page.startsWith("/app/admin/");
+}
+
+function loginCallback(url: URL): string {
+  const callback = url.searchParams.get("callbackURL");
+  if (!callback) return "/app";
+  try {
+    const destination = new URL(callback, url);
+    const path = pagePath(destination.pathname);
+    if (destination.origin !== url.origin || !isPrivateAppPath(path)) return "/app";
+    return `${path}${destination.search}${destination.hash}`;
+  } catch {
+    return "/app";
+  }
 }
 
 async function realtimeUpgrade(request: Request, env: Env): Promise<Response> {
@@ -90,6 +109,7 @@ function secureResponse(response: Response, request: Request, env: Env): Respons
 
 async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
+  const path = pagePath(url.pathname);
 
   try {
     if (rejectsCrossSiteMutation(request, env)) {
@@ -112,22 +132,30 @@ async function fetch(request: Request, env: Env, ctx: ExecutionContext): Promise
     const privateResponse = await handlePrivateApi(request, env);
     if (privateResponse) return secureResponse(privateResponse, request, env);
 
-    if (isPrivateAppPath(url.pathname)) {
+    if (path === "/login" && /(?:^|;\s*)__Host-umi_session=/u.test(request.headers.get("cookie") ?? "")) {
+      const session = await getUmiSession(request, env);
+      if (session) return secureResponse(Response.redirect(new URL(loginCallback(url), url), 302), request, env);
+    }
+
+    if (isPrivateAppPath(path)) {
       const session = await getUmiSession(request, env);
       if (!session) {
         const login = new URL("/login", url);
-        login.searchParams.set("callbackURL", `${url.pathname}${url.search}`);
+        const callback = new URL(url);
+        callback.pathname = path;
+        if (path !== url.pathname) callback.searchParams.delete("_rsc");
+        login.searchParams.set("callbackURL", `${callback.pathname}${callback.search}`);
         return secureResponse(Response.redirect(login, 302), request, env);
       }
-      if (isAdminAppPath(url.pathname) && !session.isSuper) {
+      if (isAdminAppPath(path) && !session.isSuper) {
         return secureResponse(Response.redirect(new URL("/app", url), 302), request, env);
       }
       if (!session.isSuper) {
         const onboarded = await isOnboarded(env, session.userId);
-        if (!onboarded && url.pathname !== "/app/onboarding") {
+        if (!onboarded && path !== "/app/onboarding") {
           return secureResponse(Response.redirect(new URL("/app/onboarding", url), 302), request, env);
         }
-        if (onboarded && url.pathname === "/app/onboarding") {
+        if (onboarded && path === "/app/onboarding") {
           return secureResponse(Response.redirect(new URL("/app", url), 302), request, env);
         }
       }

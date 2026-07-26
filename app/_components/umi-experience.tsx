@@ -1488,7 +1488,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
     try {
       const response = await fetch("/api/auth/sign-out", { method: "POST", credentials: "include" });
       if (!response.ok) throw new Error(await responseError(response));
-      window.location.assign("/");
+      window.location.replace("/");
     } catch (error) {
       setLogoutError(error instanceof Error ? error.message : "Não foi possível sair da conta.");
       setView("settings");
@@ -1945,7 +1945,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   const appSidebar = (
     <aside className="sidebar">
       <div className="sidebar-brand-row">
-        <button className="brand-button" type="button" onClick={() => window.location.assign("/")}>
+        <button className="brand-button" type="button" onClick={openDashboard} aria-label="Umi, ir para o painel">
           <Brand />
         </button>
         <span className="sidebar-overline">painel</span>
@@ -2566,7 +2566,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
         <main className="setup-shell">
           <Toaster />
           <header className="setup-topbar">
-            <button className="brand-button" type="button" onClick={() => window.location.assign("/")}><Brand /></button>
+            <button className="brand-button" type="button" onClick={exitWizard} aria-label="Umi, ir para o painel"><Brand /></button>
             <ol className="setup-progress" aria-label="Etapas da preparação">
               {onboardingSteps.map((label, index) => <li key={label} className={index === step ? "current" : index < step ? "done" : ""}><button type="button" disabled={index > step} onClick={() => setStep(index)} aria-current={index === step ? "step" : undefined}><span>{index < step ? "✓" : index + 1}</span>{label}</button></li>)}
             </ol>

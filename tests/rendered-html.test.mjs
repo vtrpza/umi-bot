@@ -133,17 +133,26 @@ test("mantém APIs privadas sem sessão e protege /app", async () => {
   assert.equal(response.status, 401);
   assert.equal((await response.json()).code, "UNAUTHORIZED");
 
-  const app = await worker.fetch(
-    new Request("http://localhost/app", { headers: { accept: "text/html" } }),
-    env,
-    context(),
-  );
-  assert.equal(app.status, 302);
-  assert.match(app.headers.get("location") ?? "", /\/login\?callbackURL=%2Fapp$/);
+  for (const [path, callbackURL] of [
+    ["/app", "/app"],
+    ["/app.rsc?_rsc=test", "/app"],
+    ["/app/conversas.rsc?mode=human&_rsc=test", "/app/conversas?mode=human"],
+  ]) {
+    const app = await worker.fetch(
+      new Request(`http://localhost${path}`, { headers: { accept: "text/html" } }),
+      env,
+      context(),
+    );
+    assert.equal(app.status, 302, path);
+    const login = new URL(app.headers.get("location"));
+    assert.equal(login.pathname, "/login", path);
+    assert.equal(login.searchParams.get("callbackURL"), callbackURL, path);
+    assert.equal(app.headers.get("cache-control"), "no-store", path);
+  }
 });
 
 test("usa persistência tenant-bound e remove os contratos anônimos do PoC", async () => {
-  const [landing, experience, auth, api, worker, schema, packageJson] = await Promise.all([
+  const [landing, experience, auth, api, worker, schema, packageJson, wranglerJson] = await Promise.all([
     readFile(new URL("app/page.tsx", root), "utf8"),
     readFile(new URL("app/_components/umi-experience.tsx", root), "utf8"),
     readFile(new URL("worker/auth.ts", root), "utf8"),
@@ -151,6 +160,7 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
     readFile(new URL("worker/index.ts", root), "utf8"),
     readFile(new URL("db/schema.ts", root), "utf8"),
     readFile(new URL("package.json", root), "utf8"),
+    readFile(new URL("dist/server/wrangler.json", root), "utf8"),
   ]);
 
   for (const step of ["Seu negócio", "O que a Umi sabe", "Experimente"])
@@ -171,9 +181,15 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
   assert.match(api, /content_expires_at > unixepoch\(\) \* 1000/);
   assert.match(experience, /"idempotency-key": idempotencyKey/);
   assert.match(experience, /usedReplies/);
+  assert.match(experience, /sidebar-brand-row[\s\S]{0,300}onClick=\{openDashboard\}/);
+  assert.match(experience, /setup-topbar[\s\S]{0,300}onClick=\{exitWizard\}/);
+  assert.match(experience, /window\.location\.replace\("\/"\)/);
   assert.match(worker, /processIntegrationBatch/);
   assert.match(worker, /runScheduledMaintenance/);
   assert.match(worker, /function isPrivateAppPath/);
+  const workerFirst = JSON.parse(wranglerJson).assets.run_worker_first;
+  for (const path of ["/login", "/login.rsc", "/app", "/app.rsc", "/app/*"]) assert.ok(workerFirst.includes(path), path);
+  assert.ok(!workerFirst.includes("!/app/*.*"));
 
   for (const table of [
     "workspaces",

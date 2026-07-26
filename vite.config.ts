@@ -50,7 +50,7 @@ const localBindingConfig = {
     },
   ],
   assets: {
-    run_worker_first: ["/api/*", "/webhooks/*", "/app", "/app/*", "!/app/*.*"],
+    run_worker_first: ["/api/*", "/webhooks/*", "/login", "/login.rsc", "/app", "/app.rsc", "/app/*"],
   },
   observability: {
     enabled: true,

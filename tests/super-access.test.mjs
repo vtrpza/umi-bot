@@ -178,6 +178,37 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
     const superCookie = await sessionCookie("token-super");
     const normalCookie = await sessionCookie("token-normal");
 
+    const activeLogin = await request(
+      worker,
+      environment,
+      "/login?callbackURL=%2Fapp%2Fconversas%3Fmode%3Dhuman",
+      normalCookie,
+      { headers: { accept: "text/html" } },
+    );
+    assert.equal(activeLogin.status, 302);
+    assert.equal(new URL(activeLogin.headers.get("location")).pathname, "/app/conversas");
+    assert.equal(new URL(activeLogin.headers.get("location")).search, "?mode=human");
+
+    const unsafeLogin = await request(
+      worker,
+      environment,
+      "/login?callbackURL=https%3A%2F%2Fevil.example",
+      normalCookie,
+      { headers: { accept: "text/html" } },
+    );
+    assert.equal(unsafeLogin.status, 302);
+    assert.equal(new URL(unsafeLogin.headers.get("location")).pathname, "/app");
+
+    const normalizedLogin = await request(
+      worker,
+      environment,
+      "/login?callbackURL=%2Fapp%2F..%2Fprecos",
+      normalCookie,
+      { headers: { accept: "text/html" } },
+    );
+    assert.equal(normalizedLogin.status, 302);
+    assert.equal(new URL(normalizedLogin.headers.get("location")).pathname, "/app");
+
     const visitorPage = await request(worker, environment, "/app/admin", null, { headers: { accept: "text/html" } });
     assert.equal(visitorPage.status, 302);
     assert.match(visitorPage.headers.get("location"), /\/login\?callbackURL=%2Fapp%2Fadmin$/);
@@ -482,6 +513,26 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
     });
     assert.equal(deletion.status, 403);
     assert.equal((await deletion.json()).code, "SUPER_ACCOUNT_PROTECTED");
+
+    const rejectedLogout = await request(worker, environment, "/api/auth/sign-out", normalCookie, {
+      method: "POST",
+      headers: { origin: "https://evil.example" },
+    });
+    assert.equal(rejectedLogout.status, 403);
+    assert.equal(sqlite.prepare("SELECT id FROM session WHERE token = ?").get("token-normal").id, "session-normal");
+
+    const logout = await request(worker, environment, "/api/auth/sign-out", normalCookie, {
+      method: "POST",
+      headers: { origin: "http://localhost" },
+    });
+    assert.equal(logout.status, 200);
+    assert.deepEqual(await logout.json(), { success: true });
+    assert.match(logout.headers.get("set-cookie") ?? "", /__Host-umi_session=;[^,]*Max-Age=0/i);
+    assert.equal(sqlite.prepare("SELECT id FROM session WHERE token = ?").get("token-normal"), undefined);
+
+    const loggedOutPage = await request(worker, environment, "/app", normalCookie, { headers: { accept: "text/html" } });
+    assert.equal(loggedOutPage.status, 302);
+    assert.equal(new URL(loggedOutPage.headers.get("location")).pathname, "/login");
   } finally {
     sqlite.close();
   }

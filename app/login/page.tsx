@@ -11,11 +11,22 @@ export default function LoginPage() {
     setLoading(true);
     setError("");
     try {
+      const requestedCallback = new URLSearchParams(window.location.search).get("callbackURL");
+      let callbackURL = "/app";
+      try {
+        const destination = new URL(requestedCallback ?? callbackURL, window.location.origin);
+        const path = destination.pathname.endsWith(".rsc") ? destination.pathname.slice(0, -4) : destination.pathname;
+        if (destination.origin === window.location.origin && (path === "/app" || path.startsWith("/app/"))) {
+          callbackURL = `${path}${destination.search}${destination.hash}`;
+        }
+      } catch {
+        callbackURL = "/app";
+      }
       const response = await fetch("/api/auth/sign-in/social", {
         method: "POST",
         headers: { "content-type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ provider: "google", callbackURL: "/app" }),
+        body: JSON.stringify({ provider: "google", callbackURL }),
       });
       if (!response.ok) {
         if (response.status === 503) throw new Error("O login com Google ainda não está configurado neste ambiente.");
