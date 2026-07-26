@@ -54,7 +54,7 @@ export class BaileysBridgeContainer extends Container<Env> {
                   name: error instanceof Error ? error.name : "unknown",
                 })));
             } else if (
-              (session.status === "connected" && (!session.socketOpen || session.silentSeconds > 600))
+              (session.status === "connected" && !session.socketOpen)
               || (session.status === "reconnecting" && !session.socketOpen && session.silentSeconds > 300)
             ) {
               await this.containerFetch(`http://container${path}/restart`, { method: "POST" })

@@ -644,8 +644,7 @@ async function requestPairingCode(entry, request) {
   }
 }
 
-// Force-reconnect a silently hung socket (no close event, no traffic) without
-// clearing auth — used by the DO heartbeat (P0-5).
+// Force-reconnect a socket found closed by the DO heartbeat without clearing auth.
 async function restartSession(entry) {
   if (entry.stopping) throw Object.assign(new Error("WHATSAPP_SESSION_STOPPING"), { status: 409 });
   if (entry.timer) clearTimeout(entry.timer);

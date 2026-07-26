@@ -63,6 +63,8 @@ test("container is singleton basic and auth stays behind the outbound binding", 
   assert.match(config, /max_concurrency: 10/);
   assert.match(container, /static outboundByHost = \{ "umi\.internal": outbound \}/);
   assert.match(container, /status IN \('pending', 'connected'\)/);
+  assert.match(container, /session\.status === "connected" && !session\.socketOpen/);
+  assert.doesNotMatch(container, /session\.status === "connected"[\s\S]{0,120}silentSeconds\s*>\s*600/);
   assert.match(bridge, /const sessions = new Map\(\)/);
   assert.match(bridge, /status: "logged_out"/);
   assert.doesNotMatch(bridge, /useMultiFileAuthState/);
@@ -92,7 +94,21 @@ test("pairing code offers a QR-free path validated to Brazilian numbers", () => 
 });
 
 test("connection recovery stays progress and cannot leave a stale error", () => {
+  const refreshStart = page.indexOf("const refreshConnection");
+  const refreshEnd = page.indexOf("const refreshConversations");
+  assert.ok(refreshStart >= 0 && refreshEnd > refreshStart);
+  const refreshConnection = page.slice(refreshStart, refreshEnd);
+  const connectedStart = refreshConnection.indexOf('status.status === "connected"');
+  const reconnectingStart = refreshConnection.indexOf('status.status === "reconnecting"');
+  assert.ok(connectedStart >= 0 && reconnectingStart > connectedStart);
+  const connectedRefresh = refreshConnection.slice(
+    connectedStart,
+    reconnectingStart,
+  );
   assert.doesNotMatch(page, /Reconectando o WhatsApp/);
+  assert.doesNotMatch(connectedRefresh, /setWhatsappState\("reconnecting"\)/);
+  assert.match(connectedRefresh, /current === "connected" \? current : "finalizing"/);
+  assert.doesNotMatch(page, /setLiveState\("syncing"\)/);
   assert.match(page, /status\.status === "reconnecting"[\s\S]{0,160}setWhatsappError\(""\)/);
   assert.match(page, /if \(response\.status === 409\) return null/);
   assert.match(page, /status\.method === "qr"[\s\S]{0,200}completeQrConnection\(\)/);

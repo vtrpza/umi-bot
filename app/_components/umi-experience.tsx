@@ -915,7 +915,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
       if (status.connected || status.status === "connected") {
         setPairingCode(null);
         if (status.method === "qr") {
-          setWhatsappState("reconnecting");
+          setWhatsappState((current) => current === "connected" ? current : "finalizing");
           setWhatsappError("");
           const completed = await completeQrConnection();
           if (stopped || whatsappMutatingRef.current || flow !== whatsappFlowRef.current) return;
@@ -993,7 +993,6 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
       nextResources.forEach((resource) => pending.add(resource));
       if (syncing) return;
       syncing = true;
-      setLiveState("syncing");
       try {
         while (pending.size) {
           const current = new Set(pending);
