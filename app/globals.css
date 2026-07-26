@@ -6877,6 +6877,7 @@ h3 {
 
 .inbox-redesign .inbox-composer {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding: 12px 18px 14px;
   background: var(--app-paper);
@@ -6914,12 +6915,6 @@ h3 {
   border-radius: 11px;
   background: #eef5ee;
   font-size: 14px;
-}
-
-@media (min-width: 821px) {
-  .inbox-redesign .human-reply textarea {
-    min-height: 88px;
-  }
 }
 
 .inbox-redesign .human-reply .button {
