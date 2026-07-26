@@ -6916,6 +6916,12 @@ h3 {
   font-size: 14px;
 }
 
+@media (min-width: 821px) {
+  .inbox-redesign .human-reply textarea {
+    min-height: 88px;
+  }
+}
+
 .inbox-redesign .human-reply .button {
   min-height: 48px;
   padding-inline: 19px;
