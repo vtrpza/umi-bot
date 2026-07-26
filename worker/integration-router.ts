@@ -1564,27 +1564,49 @@ async function activateBaileysConnection(
   db: Database,
   connection: ConnectionRow,
   displayPhone: string,
+  occurredAt: number,
+  eventKey: string,
 ): Promise<void> {
   const now = Date.now();
+  const latestGuard = (entity: number, time: number, key: number) => `NOT EXISTS (
+    SELECT 1 FROM webhook_events
+    WHERE provider = 'baileys' AND entity_id = ?${entity}
+      AND kind LIKE 'baileys.connection.updated:%'
+      AND (received_at > ?${time} OR (received_at = ?${time} AND event_id > ?${key}))
+  )`;
   const [updated] = await db.batch([
     db.prepare(
       `UPDATE whatsapp_connections SET display_phone = ?1, status = 'connected',
        connected_at = coalesce(connected_at, ?2), updated_at = ?2
-       WHERE id = ?3 AND provider = 'baileys' AND status IN ('pending', 'connected')`,
-    ).bind(displayPhone, now, connection.id),
+       WHERE id = ?3 AND provider = 'baileys' AND (
+         status IN ('pending', 'connected')
+         OR (status = 'disconnected' AND EXISTS (
+           SELECT 1 FROM webhook_events
+           WHERE provider = 'baileys' AND entity_id = ?3
+             AND kind LIKE 'baileys.connection.updated:%'
+             AND (received_at < ?4 OR (received_at = ?4 AND event_id < ?5))
+         ))
+       ) AND ${latestGuard(3, 4, 5)}`,
+    ).bind(displayPhone, now, connection.id, occurredAt, eventKey),
     db.prepare(
       `UPDATE usage_monthly SET test_replies = 0, updated_at = ?1
        WHERE workspace_id = ?2
-         AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?2 AND status = 'trial_pending')`,
-    ).bind(now, connection.workspace_id),
+         AND EXISTS (SELECT 1 FROM workspaces WHERE id = ?2 AND status = 'trial_pending')
+         AND EXISTS (SELECT 1 FROM whatsapp_connections WHERE id = ?3 AND status = 'connected')
+         AND ${latestGuard(3, 4, 5)}`,
+    ).bind(now, connection.workspace_id, connection.id, occurredAt, eventKey),
     db.prepare(
       `UPDATE workspaces SET status = 'trialing', plan_code = 'trial',
        trial_starts_at = ?1, trial_ends_at = ?2, updated_at = ?1
-       WHERE id = ?3 AND status = 'trial_pending'`,
-    ).bind(now, now + TRIAL_MS, connection.workspace_id),
+       WHERE id = ?3 AND status = 'trial_pending'
+         AND EXISTS (SELECT 1 FROM whatsapp_connections WHERE id = ?4 AND status = 'connected')
+         AND ${latestGuard(4, 5, 6)}`,
+    ).bind(now, now + TRIAL_MS, connection.workspace_id, connection.id, occurredAt, eventKey),
     db.prepare(
-      "UPDATE bots SET status = 'active', updated_at = ?1 WHERE workspace_id = ?2",
-    ).bind(now, connection.workspace_id),
+      `UPDATE bots SET status = 'active', updated_at = ?1 WHERE workspace_id = ?2
+       AND EXISTS (SELECT 1 FROM whatsapp_connections WHERE id = ?3 AND status = 'connected')
+       AND ${latestGuard(3, 4, 5)}`,
+    ).bind(now, connection.workspace_id, connection.id, occurredAt, eventKey),
   ]);
   if (!updated.meta.changes) throw new Error("baileys_connection_state_changed");
   await recordAudit(
@@ -1629,7 +1651,20 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
        FROM whatsapp_connections WHERE id = ?1 AND provider = 'baileys' LIMIT 1`,
     ).bind(connectionId).first<ConnectionRow>();
     if (!connection) return fail(404, "WHATSAPP_CONNECTION_NOT_FOUND", "A conexão não existe.");
-    const receivedAt = new Date().toISOString();
+    const rawOccurredAt = type === "connection" ? validBridgeString(value.occurredAt, 64) : null;
+    const occurredAtMs = rawOccurredAt ? new Date(rawOccurredAt).getTime() : NaN;
+    const eventSequence = type === "connection" && Number.isInteger(value.eventSequence)
+      ? Number(value.eventSequence)
+      : 0;
+    if (type === "connection" && rawOccurredAt && !Number.isFinite(occurredAtMs)) {
+      throw new IntegrationInputError("INVALID_BAILEYS_CONNECTION", "O horário interno é inválido.");
+    }
+    const receivedAt = Number.isFinite(occurredAtMs)
+      ? new Date(occurredAtMs).toISOString()
+      : new Date().toISOString();
+    let staleConnectionEvent = type === "connection"
+      && (!Number.isFinite(occurredAtMs) || eventSequence < 1);
+    let persistedConnectionState: string | null = null;
     let event: IntegrationEvent;
     let storedKind: string;
 
@@ -1729,28 +1764,64 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
       if (status === "reconnecting" && Number.isInteger(disconnectCode) && disconnectCode >= 100 && disconnectCode <= 599) {
         console.warn(JSON.stringify({ event: "baileys_connection_closed", code: disconnectCode }));
       }
-      if (status === "connected") await activateBaileysConnection(db, connection, displayPhone);
-      if (status === "failed" || status === "logged_out") {
-        await db.batch([
-          db.prepare(
-            `UPDATE whatsapp_connections SET status = ?1, updated_at = unixepoch() * 1000 WHERE id = ?2`,
-          ).bind(status === "logged_out" ? "disconnected" : "failed", connectionId),
-          db.prepare(
-            "UPDATE bots SET status = 'paused', updated_at = unixepoch() * 1000 WHERE workspace_id = ?1",
-          ).bind(connection.workspace_id),
-        ]);
-      }
       event = {
         provider: "baileys",
-        eventKey: `baileys:connection:${connectionId}:${status}:${Date.now()}`,
+        eventKey: `baileys:connection:${connectionId}:${Number.isFinite(occurredAtMs) ? occurredAtMs : Date.now()}:${String(eventSequence).padStart(12, "0")}:${status}`,
         workspaceId: connection.workspace_id,
         kind: "baileys.connection.updated",
         entityId: connectionId,
         receivedAt,
       };
       storedKind = `${event.kind}:${status}`;
+      persistedConnectionState = await persistWebhookEvent(db, event, connection.workspace_id, storedKind);
+      if (Number.isFinite(occurredAtMs)) {
+        const latest = await db.prepare(
+          `SELECT received_at, event_id FROM webhook_events
+           WHERE provider = 'baileys' AND entity_id = ?1 AND kind LIKE 'baileys.connection.updated:%'
+           ORDER BY received_at DESC, event_id DESC LIMIT 1`,
+        ).bind(connectionId).first<{ received_at: number; event_id: string }>();
+        staleConnectionEvent = Boolean(latest && (
+          latest.received_at > occurredAtMs
+          || (latest.received_at === occurredAtMs && latest.event_id > event.eventKey)
+        ));
+      }
+      if (!staleConnectionEvent && status === "connected") {
+        await activateBaileysConnection(db, connection, displayPhone, occurredAtMs, event.eventKey);
+      }
+      if (!staleConnectionEvent && (status === "pending" || status === "reconnecting")) {
+        await db.prepare(
+          `UPDATE whatsapp_connections SET status = 'pending', updated_at = unixepoch() * 1000
+           WHERE id = ?1 AND provider = 'baileys' AND status IN ('pending', 'connected')
+             AND NOT EXISTS (
+               SELECT 1 FROM webhook_events
+               WHERE provider = 'baileys' AND entity_id = ?1
+                 AND kind LIKE 'baileys.connection.updated:%'
+                 AND (received_at > ?2 OR (received_at = ?2 AND event_id > ?3))
+             )`,
+        ).bind(connectionId, occurredAtMs, event.eventKey).run();
+      }
+      if (!staleConnectionEvent && (status === "failed" || status === "logged_out")) {
+        await db.batch([
+          db.prepare(
+            `UPDATE whatsapp_connections SET status = ?1, updated_at = unixepoch() * 1000
+             WHERE id = ?2 AND NOT EXISTS (
+               SELECT 1 FROM webhook_events
+               WHERE provider = 'baileys' AND entity_id = ?2
+                 AND kind LIKE 'baileys.connection.updated:%'
+                 AND (received_at > ?3 OR (received_at = ?3 AND event_id > ?4))
+             )`,
+          ).bind(status === "logged_out" ? "disconnected" : "failed", connectionId, occurredAtMs, event.eventKey),
+          db.prepare(
+            `UPDATE bots SET status = 'paused', updated_at = unixepoch() * 1000
+             WHERE workspace_id = ?1 AND EXISTS (
+               SELECT 1 FROM whatsapp_connections
+               WHERE id = ?2 AND status = ?3
+             )`,
+          ).bind(connection.workspace_id, connectionId, status === "logged_out" ? "disconnected" : "failed"),
+        ]);
+      }
     }
-    const state = await persistWebhookEvent(db, event, connection.workspace_id, storedKind);
+    const state = persistedConnectionState ?? await persistWebhookEvent(db, event, connection.workspace_id, storedKind);
     if (state === "received" || state === "failed") await enqueueEvents(db, eventQueue(env), [event]);
     const liveResources: RealtimeResource[] = type === "connection"
       ? ["account", "connection"]

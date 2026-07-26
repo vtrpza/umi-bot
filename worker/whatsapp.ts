@@ -44,7 +44,12 @@ async function bridgeJson<T>(env: Env, path: string, init?: RequestInit, timeout
   let response: Response;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const request = bridge(env).containerFetch(`http://container${path}`, init);
+    // Request is RPC-streamable. Passing FormData/AbortSignal in the RPC init
+    // object is not, and also bypasses the Container fetch override that injects
+    // the bridge secret before startup.
+    const requestInit = { ...init };
+    delete requestInit.signal;
+    const request = bridge(env).fetch(new Request(`http://container${path}`, requestInit));
     response = await Promise.race([
       request,
       new Promise<Response>((_, reject) => {

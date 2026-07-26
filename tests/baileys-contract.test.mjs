@@ -8,7 +8,7 @@ const [router, api, transport, container, page, config, bridge, realtime, worker
   readFile(new URL("worker/api.ts", root), "utf8"),
   readFile(new URL("worker/whatsapp.ts", root), "utf8"),
   readFile(new URL("worker/baileys-container.ts", root), "utf8"),
-  readFile(new URL("app/page.tsx", root), "utf8"),
+  readFile(new URL("app/_components/umi-experience.tsx", root), "utf8"),
   readFile(new URL("vite.config.ts", root), "utf8"),
   readFile(new URL("bridge/src/server.mjs", root), "utf8"),
   readFile(new URL("worker/realtime.ts", root), "utf8"),
@@ -22,7 +22,8 @@ test("automatic and human replies share provider dispatch", () => {
   assert.match(api, /sendWhatsAppTextTransport/);
   assert.match(api, /SELECT id, provider, phone_number_id FROM whatsapp_connections/);
   assert.match(transport, /connection\.provider === "meta"/);
-  assert.match(transport, /containerFetch/);
+  assert.match(transport, /bridge\(env\)\.fetch\(new Request/);
+  assert.doesNotMatch(transport, /\.containerFetch/);
   assert.match(transport, /Promise\.race/);
   assert.match(transport, /error\.name = "TimeoutError"/);
   assert.doesNotMatch(transport, /signal: AbortSignal\.timeout/);

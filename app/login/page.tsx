@@ -36,8 +36,8 @@ export default function LoginPage() {
       <Link className="brand login-brand" href="/" aria-label="Umi, página inicial"><span className="brand-mark" aria-hidden="true" /><span>umi</span></Link>
       <section className="login-card" aria-labelledby="login-title">
         <span className="section-kicker">Área do cliente</span>
-        <h1 id="login-title">Entre para criar seu agente.</h1>
-        <p>Configure conhecimento, qualificação e WhatsApp pelo celular. Sem código.</p>
+        <h1 id="login-title">Entre para acessar seu agente ou participar do piloto.</h1>
+        <p>Configure conhecimento, qualificação e WhatsApp pelo celular. Sem programação. O primeiro acesso faz parte do piloto assistido.</p>
         <button className="google-button" type="button" onClick={() => void signIn()} disabled={loading}><span aria-hidden="true">G</span>{loading ? "Abrindo Google…" : "Continuar com Google"}</button>
         {error ? <p className="inline-error" role="alert">{error}</p> : null}
         <small>Ao continuar, você concorda com os <Link href="/termos">Termos</Link> e o <Link href="/privacidade">Aviso de Privacidade</Link>.</small>

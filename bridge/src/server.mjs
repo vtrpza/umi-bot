@@ -21,6 +21,9 @@ import {
 
 const PORT = Number(process.env.PORT || 8080);
 const sessions = new Map();
+const starts = new Map();
+let connectionEventSequence = 0;
+let lastConnectionEventAt = 0;
 const noop = () => {};
 function baileysLog(level, args) {
   const payload = { event: `baileys_${level}` };
@@ -177,23 +180,129 @@ async function postEvent(value, file = null) {
   await deliverEvent(spoolId, value, file);
 }
 
+function queueSessionEvent(entry, task) {
+  const pending = entry.eventQueue.catch(noop).then(task);
+  entry.eventQueue = pending.catch(noop);
+  return pending;
+}
+
+function postSessionEvent(entry, value) {
+  const occurredAt = Math.max(Date.now(), lastConnectionEventAt + 1);
+  lastConnectionEventAt = occurredAt;
+  const event = value.type === "connection"
+    ? {
+      ...value,
+      occurredAt: new Date(occurredAt).toISOString(),
+      eventSequence: ++connectionEventSequence,
+    }
+    : value;
+  return queueSessionEvent(entry, () => postEvent(event));
+}
+
+function saveSessionCreds(entry, auth, update) {
+  const pending = entry.authWrites.catch(noop).then(() => auth.saveCreds(update));
+  entry.authWrites = pending.catch(noop);
+  return pending;
+}
+
+async function clearSessionAuth(entry) {
+  const previous = entry.authCleanup ?? Promise.resolve();
+  const cleanup = previous.catch(noop).then(async () => {
+    await entry.authPromise?.catch(noop);
+    let lastError;
+    for (const delay of [0, 1_000, 5_000]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      try {
+        if (entry.auth?.state?.keys?.clear) return await entry.auth.state.keys.clear();
+        return await clearAuthState(entry.id);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
+  });
+  entry.authCleanup = cleanup;
+  return cleanup;
+}
+
+function retrySessionAuthCleanup(entry) {
+  if (entry.cleanupTimer) return;
+  entry.cleanupTimer = setTimeout(() => {
+    entry.cleanupTimer = null;
+    void clearSessionAuth(entry).then(() => {
+      if (sessions.get(entry.id) !== entry) return;
+      sessions.delete(entry.id);
+      void postSessionEvent(entry, { type: "connection", connectionId: entry.id, status: "logged_out" })
+        .catch((error) => console.error(JSON.stringify({ event: "baileys_connection_event_failed", name: error?.name || "unknown" })));
+    }).catch((error) => {
+      console.error(JSON.stringify({ event: "baileys_auth_clear_retry_failed", connectionId: entry.id, name: error?.name || "unknown" }));
+      retrySessionAuthCleanup(entry);
+    });
+  }, 30_000);
+}
+
 // Re-flush events stranded past the 48s retry window (Worker was unreachable).
+let spoolFlush = null;
+
 async function flushSpool() {
+  if (spoolFlush) return spoolFlush;
+  const run = flushSpoolOnce();
+  spoolFlush = run;
+  try {
+    await run;
+  } finally {
+    if (spoolFlush === run) spoolFlush = null;
+  }
+}
+
+async function flushSpoolOnce() {
   const ids = await spoolIds();
   if (!ids.length) return;
   for (const id of ids) {
     const entry = await spoolRead(id);
-    if (entry) await deliverEvent(id, entry.value, entry.file);
+    if (!entry) continue;
+    const session = entry.value?.type === "connection" && typeof entry.value.connectionId === "string"
+      ? sessions.get(entry.value.connectionId)
+      : null;
+    if (session) await queueSessionEvent(session, () => deliverEvent(id, entry.value, entry.file));
+    else await deliverEvent(id, entry.value, entry.file);
   }
 }
 
 async function connect(entry) {
   if (entry.stopping) return;
+  if (entry.connecting) return entry.connecting;
+  const pending = connectOnce(entry);
+  entry.connecting = pending;
+  try {
+    await pending;
+  } finally {
+    if (entry.connecting === pending) entry.connecting = null;
+  }
+}
+
+async function connectOnce(entry) {
+  if (entry.stopping) return;
   entry.timer = null;
+  const generation = (entry.generation += 1);
+  if (entry.authCleanup) await entry.authCleanup;
+  await entry.auth?.retire?.();
+  await entry.authWrites;
   const version = await resolveWaVersion();
+  if (entry.stopping) return;
   console.info(JSON.stringify({ event: "baileys_web_version", connectionId: entry.id, version: version.join(".") }));
-  const auth = await remoteAuthState(entry.id);
+  const authPromise = remoteAuthState(entry.id);
+  entry.authPromise = authPromise;
+  const auth = await authPromise;
   entry.auth = auth;
+  if (entry.stopping) {
+    await auth.state.keys.clear().catch((error) => console.error(JSON.stringify({
+      event: "baileys_auth_clear_failed",
+      connectionId: entry.id,
+      name: error?.name || "unknown",
+    })));
+    return;
+  }
   const socket = makeWASocket({
     auth: auth.state,
     browser: PAIRING_BROWSER,
@@ -204,56 +313,106 @@ async function connect(entry) {
     syncFullHistory: false,
     version,
   });
-  entry.socket = socket;
-  socket.ev.on("creds.update", (update) => {
-    if (entry.stopping) return;
-    return auth.saveCreds(update);
-  });
-  socket.ev.on("connection.update", async (update) => {
-    if (entry.socket !== socket || entry.stopping) return;
-    entry.lastEventAt = Date.now();
-    if (update.qr) {
-      entry.status = "pending";
-      entry.qr = await qrDataUrl(update.qr);
-      entry.error = null;
-    }
-    if (update.connection === "open") {
-      entry.status = "connected";
-      entry.qr = null;
-      entry.pairingCode = null;
-      entry.error = null;
-      entry.attempt = 0;
-      entry.displayPhone = phoneFromJid(auth.state.creds.me?.id);
-      await postEvent({ type: "connection", connectionId: entry.id, status: "connected", displayPhone: entry.displayPhone });
-    }
-    if (update.connection !== "close") return;
-    await auth.saveCreds();
+  if (entry.stopping) {
+    socket.end(undefined);
     socket.signalRepository.close?.();
-    const code = disconnectCode(update.lastDisconnect?.error);
-    console.error(JSON.stringify({ event: "baileys_connection_closed", connectionId: entry.id, code }));
-    if (!shouldReconnect(code)) {
-      sessions.delete(entry.id);
-      await clearAuthState(entry.id).catch(noop);
-      await postEvent({ type: "connection", connectionId: entry.id, status: "logged_out" });
-      return;
-    }
-    entry.status = "reconnecting";
-    entry.qr = null;
-    // The forced restart right after a successful pairing is expected, not an error.
-    entry.error = isExpectedRestart(code)
-      ? null
-      : "Não foi possível manter a conexão. Tentando novamente.";
-    await postEvent({ type: "connection", connectionId: entry.id, status: "reconnecting", disconnectCode: code });
-    const delay = reconnectDelay(entry.attempt);
-    entry.attempt += 1;
-    entry.timer = setTimeout(() => connect(entry).catch((error) => scheduleAfterConnectFailure(entry, error)), delay * 1_000);
+    return;
+  }
+  entry.socket = socket;
+  const isCurrentSocket = () => !entry.stopping
+    && sessions.get(entry.id) === entry
+    && entry.generation === generation
+    && entry.socket === socket;
+  const isCurrentGeneration = () => !entry.stopping
+    && sessions.get(entry.id) === entry
+    && entry.generation === generation;
+  socket.ev.on("creds.update", (update) => {
+    if (!isCurrentSocket()) return;
+    void saveSessionCreds(entry, auth, update).catch((error) => console.error(JSON.stringify({
+      event: "baileys_auth_persist_failed",
+      connectionId: entry.id,
+      name: error?.name || "unknown",
+    })));
+  });
+  socket.ev.on("connection.update", (update) => {
+    void (async () => {
+      if (!isCurrentSocket()) return;
+      entry.lastEventAt = Date.now();
+      if (update.qr) {
+        const qr = await qrDataUrl(update.qr);
+        if (!isCurrentSocket()) return;
+        entry.status = "pending";
+        entry.qr = qr;
+        entry.error = null;
+      }
+      if (!isCurrentSocket()) return;
+      if (update.connection === "open") {
+        entry.status = "connected";
+        entry.socketOpen = true;
+        entry.qr = null;
+        entry.pairingCode = null;
+        entry.error = null;
+        entry.attempt = 0;
+        entry.displayPhone = phoneFromJid(auth.state.creds.me?.id);
+        void postSessionEvent(entry, { type: "connection", connectionId: entry.id, status: "connected", displayPhone: entry.displayPhone })
+          .catch((error) => console.error(JSON.stringify({ event: "baileys_connection_event_failed", name: error?.name || "unknown" })));
+      }
+      if (update.connection !== "close") return;
+      await saveSessionCreds(entry, auth).catch((error) => console.error(JSON.stringify({
+        event: "baileys_auth_persist_failed",
+        connectionId: entry.id,
+        name: error?.name || "unknown",
+      })));
+      if (!isCurrentSocket()) return;
+      entry.socketOpen = false;
+      entry.socket = null;
+      socket.signalRepository.close?.();
+      const code = disconnectCode(update.lastDisconnect?.error);
+      console.error(JSON.stringify({ event: "baileys_connection_closed", connectionId: entry.id, code }));
+      if (!shouldReconnect(code)) {
+        try {
+          await clearSessionAuth(entry);
+        } catch (error) {
+          entry.stopping = true;
+          entry.status = "failed";
+          entry.error = "Não foi possível limpar a sessão antiga.";
+          console.error(JSON.stringify({ event: "baileys_auth_clear_failed", connectionId: entry.id, name: error?.name || "unknown" }));
+          void postSessionEvent(entry, { type: "connection", connectionId: entry.id, status: "failed" })
+            .catch((caught) => console.error(JSON.stringify({ event: "baileys_connection_event_failed", name: caught?.name || "unknown" })));
+          retrySessionAuthCleanup(entry);
+          return;
+        }
+        if (!isCurrentGeneration()) return;
+        sessions.delete(entry.id);
+        void postSessionEvent(entry, { type: "connection", connectionId: entry.id, status: "logged_out" })
+          .catch((error) => console.error(JSON.stringify({ event: "baileys_connection_event_failed", name: error?.name || "unknown" })));
+        return;
+      }
+      if (!isCurrentGeneration()) return;
+      entry.status = "reconnecting";
+      entry.qr = null;
+      // The forced restart right after a successful pairing is expected, not an error.
+      entry.error = isExpectedRestart(code)
+        ? null
+        : "Não foi possível manter a conexão. Tentando novamente.";
+      const delay = reconnectDelay(entry.attempt);
+      entry.attempt += 1;
+      entry.timer = setTimeout(() => connect(entry).catch((error) => scheduleAfterConnectFailure(entry, error)), delay * 1_000);
+      void postSessionEvent(entry, { type: "connection", connectionId: entry.id, status: "reconnecting", disconnectCode: code })
+        .catch((error) => console.error(JSON.stringify({ event: "baileys_connection_event_failed", name: error?.name || "unknown" })));
+    })().catch((error) => console.error(JSON.stringify({
+      event: "baileys_connection_handler_failed",
+      connectionId: entry.id,
+      name: error?.name || "unknown",
+    })));
   });
   socket.ev.on("messages.upsert", ({ messages, type }) => {
-    if (type !== "notify") return;
+    if (type !== "notify" || !isCurrentSocket()) return;
     entry.lastEventAt = Date.now();
     for (const message of messages) void handleIncoming(entry, socket, message);
   });
   socket.ev.on("messages.update", (updates) => {
+    if (!isCurrentSocket()) return;
     entry.lastEventAt = Date.now();
     for (const item of updates) {
       const status = receiptStatus(item.update.status);
@@ -264,13 +423,15 @@ async function connect(entry) {
         messageId: item.key.id,
         status,
         timestamp: new Date().toISOString(),
-      });
+      }).catch((error) => console.error(JSON.stringify({ event: "baileys_status_event_failed", name: error?.name || "unknown" })));
     }
   });
 }
 
 function scheduleAfterConnectFailure(entry, error) {
   if (entry.stopping || !sessions.has(entry.id)) return;
+  entry.socketOpen = false;
+  entry.socket = null;
   entry.status = "reconnecting";
   entry.error = "Não foi possível restabelecer a conexão.";
   console.error(JSON.stringify({ event: "baileys_reconnect_failed", connectionId: entry.id, name: error?.name || "unknown" }));
@@ -283,6 +444,7 @@ async function handleIncoming(entry, socket, message) {
   try {
     const normalized = await normalizeIncomingMessage(socket, message, logger);
     if (!normalized) return;
+    if (entry.stopping || entry.socket !== socket) return;
     const { file, ...event } = normalized;
     await postEvent({ type: "message", connectionId: entry.id, ...event }, file);
   } catch (error) {
@@ -292,18 +454,43 @@ async function handleIncoming(entry, socket, message) {
 
 async function discardPendingSession(entry) {
   entry.stopping = true;
+  entry.socketOpen = false;
   if (entry.timer) clearTimeout(entry.timer);
   entry.socket?.end(undefined);
   entry.socket?.signalRepository.close?.();
-  sessions.delete(entry.id);
-  await clearAuthState(entry.id);
+  try {
+    await clearSessionAuth(entry);
+  } catch (error) {
+    console.error(JSON.stringify({ event: "baileys_auth_clear_failed", connectionId: entry.id, name: error?.name || "unknown" }));
+    retrySessionAuthCleanup(entry);
+    throw error;
+  }
+  if (sessions.get(entry.id) === entry) sessions.delete(entry.id);
 }
 
 async function startSession(id, fresh = false) {
+  const pending = starts.get(id);
+  if (pending) return pending;
+  const run = startSessionOnce(id, fresh);
+  starts.set(id, run);
+  try {
+    return await run;
+  } finally {
+    if (starts.get(id) === run) starts.delete(id);
+  }
+}
+
+async function startSessionOnce(id, fresh = false) {
   const current = sessions.get(id);
   if (current) {
-    if (!fresh || current.status === "connected" || current.auth?.state.creds.me?.id) return current;
-    await discardPendingSession(current);
+    if (current.stopping) {
+      await (current.stopPromise ?? current.authCleanup);
+      if (sessions.get(id) === current) sessions.delete(id);
+    } else {
+      if (!fresh || current.status === "connected"
+        || (current.status === "pending" && current.auth?.state.creds.me?.id)) return current;
+      await discardPendingSession(current);
+    }
   }
   if (!canStartSession(sessions.size)) {
     const error = new Error("WHATSAPP_CAPACITY_REACHED");
@@ -320,8 +507,17 @@ async function startSession(id, fresh = false) {
     attempt: 0,
     timer: null,
     socket: null,
+    socketOpen: false,
     auth: null,
+    authPromise: null,
+    authWrites: Promise.resolve(),
+    authCleanup: null,
+    cleanupTimer: null,
     stopping: false,
+    stopPromise: null,
+    connecting: null,
+    generation: 0,
+    eventQueue: Promise.resolve(),
     lastEventAt: Date.now(),
   };
   sessions.set(id, entry);
@@ -329,13 +525,21 @@ async function startSession(id, fresh = false) {
     await connect(entry);
     return entry;
   } catch (error) {
-    sessions.delete(id);
+    if (sessions.get(id) === entry) sessions.delete(id);
     throw error;
   }
 }
 
 async function stopSession(entry) {
+  if (entry.stopPromise) return entry.stopPromise;
   entry.stopping = true;
+  const pending = stopSessionOnce(entry);
+  entry.stopPromise = pending;
+  return pending;
+}
+
+async function stopSessionOnce(entry) {
+  entry.socketOpen = false;
   if (entry.timer) clearTimeout(entry.timer);
   try {
     await Promise.race([
@@ -346,9 +550,15 @@ async function stopSession(entry) {
     entry.socket?.end(undefined);
   }
   entry.socket?.signalRepository.close?.();
+  try {
+    await clearSessionAuth(entry);
+  } catch (error) {
+    console.error(JSON.stringify({ event: "baileys_auth_clear_failed", connectionId: entry.id, name: error?.name || "unknown" }));
+    retrySessionAuthCleanup(entry);
+    throw error;
+  }
   sessions.delete(entry.id);
-  await clearAuthState(entry.id);
-  await postEvent({ type: "connection", connectionId: entry.id, status: "logged_out" });
+  await postSessionEvent(entry, { type: "connection", connectionId: entry.id, status: "logged_out" });
 }
 
 async function requestBody(request) {
@@ -437,13 +647,16 @@ async function requestPairingCode(entry, request) {
 // Force-reconnect a silently hung socket (no close event, no traffic) without
 // clearing auth — used by the DO heartbeat (P0-5).
 async function restartSession(entry) {
+  if (entry.stopping) throw Object.assign(new Error("WHATSAPP_SESSION_STOPPING"), { status: 409 });
   if (entry.timer) clearTimeout(entry.timer);
-  entry.socket?.end(undefined);
-  entry.socket?.signalRepository.close?.();
+  const socket = entry.socket;
+  entry.socketOpen = false;
   entry.socket = null;
   entry.status = "reconnecting";
   entry.error = null;
   entry.lastEventAt = Date.now();
+  socket?.end(undefined);
+  socket?.signalRepository.close?.();
   await connect(entry);
   return entry;
 }
@@ -457,6 +670,7 @@ async function route(request) {
       sessions: [...sessions.values()].map((e) => ({
         id: e.id,
         status: e.status,
+        socketOpen: e.socketOpen === true,
         silentSeconds: Math.round((now - (e.lastEventAt || now)) / 1000),
       })),
     });

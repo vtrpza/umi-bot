@@ -4,7 +4,7 @@ Estado deste documento: plano operacional do piloto. Preços de terceiros, regra
 
 ## Tese do produto
 
-Umi é o agente de IA multimodal para WhatsApp que aprende com o negócio, entende textos, imagens, mensagens de voz e áudios compatíveis, apresenta produtos com fotos e preços confirmados, qualifica clientes e chama uma pessoa na hora certa. A configuração é guiada pelo celular, sem código e sem editor de fluxos.
+Umi é o agente de IA para WhatsApp que aprende com o negócio, entende textos, imagens, mensagens de voz e áudios compatíveis, apresenta produtos com fotos e dados cadastrados, qualifica clientes e coloca a conversa na fila humana quando necessário. A configuração é guiada pelo celular, sem programação e sem editor de fluxos.
 
 O cliente inicial é uma empresa brasileira de serviços ou comércio com 2–20 colaboradores, um número principal, 100–3.000 contatos mensais e ticket médio acima de aproximadamente R$ 150. As primeiras verticais são moda e varejo com catálogo, beleza e estética não médica, educação e autoescolas, imobiliárias, manutenção residencial e serviços profissionais não regulados.
 
@@ -30,7 +30,7 @@ Preços acima são referências observadas em 21/07/2026 e não devem ser public
 | Pro | R$ 394,68 | R$ 3.946,80 | 1.500/mês | 50 arquivos, 100 MB | 1 dia útil e revisão de lançamento |
 | Escala | R$ 790,68 | R$ 7.906,80 | 3.000/mês | 100 arquivos, 250 MB | alvo de 4 horas úteis |
 
-Todos incluem um proprietário, workspace, agente, número, inbox, qualificação, handoff, entendimento de imagens, mensagens de voz e áudios compatíveis, catálogo e respostas com foto ou áudio. O teste dura 14 dias ou 100 respostas, começa apenas após a conexão bem-sucedida do WhatsApp e não exige cartão.
+Todos incluem um proprietário, agente, número, central de conversas, qualificação, transferência humana, entendimento de imagens, mensagens de voz e áudios compatíveis, catálogo e respostas com foto. O teste dura 14 dias ou 100 respostas, começa apenas após a conexão bem-sucedida do WhatsApp e não exige cartão.
 
 Regras implementadas no produto:
 

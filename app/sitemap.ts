@@ -1,6 +1,6 @@
 import type { MetadataRoute } from "next";
 
-const routes = ["", "/precos", "/catalogo-whatsapp", "/agente-ia-whatsapp", "/chatbot-whatsapp", "/whatsapp", "/para/servicos", "/termos", "/privacidade", "/dpa", "/suporte"];
+const routes = ["", "/precos", "/catalogo-whatsapp", "/agente-ia-whatsapp", "/chatbot-whatsapp", "/whatsapp", "/para/servicos"];
 
 export default function sitemap(): MetadataRoute.Sitemap {
   const baseUrl = (process.env.APP_BASE_URL ?? "http://localhost:3000").replace(/\/$/, "");

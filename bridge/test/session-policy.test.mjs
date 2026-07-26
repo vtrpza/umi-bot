@@ -48,14 +48,15 @@ test("persists credentials before reconnecting after the first pairing", async (
   assert.match(source, /version: latest\.version/);
   assert.doesNotMatch(source, /shouldSyncHistoryMessage/);
   const closeHandler = source.slice(source.indexOf('if (update.connection !== "close") return;'));
-  assert.ok(closeHandler.indexOf("await auth.saveCreds();") < closeHandler.indexOf("setTimeout(() => connect(entry)"));
+  assert.ok(closeHandler.indexOf("await saveSessionCreds(entry, auth)") < closeHandler.indexOf("setTimeout(() => connect(entry)"));
   assert.match(closeHandler, /status: "reconnecting", disconnectCode: code/);
   assert.match(closeHandler, /isExpectedRestart\(code\)/);
 });
 
 test("regenerating a pending QR discards its previous auth state", async () => {
   const source = await readFile(new URL("../src/server.mjs", import.meta.url), "utf8");
-  assert.match(source, /async function startSession\(id, fresh = false\)/);
-  assert.match(source, /if \(!fresh \|\| current\.status === "connected" \|\| current\.auth\?\.state\.creds\.me\?\.id\) return current;\s+await discardPendingSession\(current\);/);
+  assert.match(source, /async function startSessionOnce\(id, fresh = false\)/);
+  assert.match(source, /if \(current\.stopping\) \{\s+await \(current\.stopPromise \?\? current\.authCleanup\);/);
+  assert.match(source, /if \(!fresh \|\| current\.status === "connected"\s+\|\| \(current\.status === "pending" && current\.auth\?\.state\.creds\.me\?\.id\)\) return current;/);
   assert.match(source, /startSession\(id, true\)/);
 });

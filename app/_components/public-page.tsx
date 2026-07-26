@@ -29,6 +29,7 @@ export function pageMetadata(page: PublicPageData): Metadata {
     title: page.title,
     description: page.description,
     alternates: { canonical: page.path },
+    ...(page.legal ? { robots: { index: false, follow: false } } : {}),
     openGraph: {
       title: `${page.title} | Umi`,
       description: page.description,
@@ -59,7 +60,7 @@ export function PublicPage({ page, children }: { page: PublicPageData; children?
       <nav className="topnav public-nav" aria-label="Navegação principal">
         <Link className="brand-button" href="/" aria-label="Umi, página inicial"><Brand /></Link>
         <div className="nav-links"><Link href="/agente-ia-whatsapp">Produto</Link><Link href="/catalogo-whatsapp">Catálogo</Link><Link href="/para/servicos">Para serviços</Link><Link href="/precos">Preços</Link></div>
-        <div className="nav-actions"><Link className="button button-ghost" href="/login">Entrar</Link><Link className="button button-primary" href="/login">Criar meu agente</Link></div>
+        <div className="nav-actions"><Link className="button button-ghost" href="/login">Entrar</Link><Link className="button button-primary" href="/login">Participar do piloto</Link></div>
       </nav>
 
       <article className="public-article">
@@ -84,7 +85,7 @@ export function PublicPage({ page, children }: { page: PublicPageData; children?
 
         {page.faqs?.length ? <section className="faq-section public-faq"><div><span className="section-kicker">Dúvidas frequentes</span><h2>Respostas diretas</h2></div><div className="faq-list">{page.faqs.map((faq) => <details key={faq.question}><summary>{faq.question}</summary><p>{faq.answer}</p></details>)}</div></section> : null}
 
-        {!page.legal ? <section className="public-cta"><span className="section-kicker">Teste assistido</span><h2>{page.cta ?? "Crie seu agente e teste antes de conectar."}</h2><Link className="button button-coral button-large" href="/login">Criar meu agente grátis →</Link><p>14 dias ou 100 respostas. Sem cartão.</p></section> : null}
+        {!page.legal ? <section className="public-cta"><span className="section-kicker">Piloto assistido</span><h2>{page.cta ?? "Traga uma dúvida real do seu negócio para começar."}</h2><Link className="button button-coral button-large" href="/login">Participar do piloto →</Link><p>O teste começa depois da conexão. Sem cartão.</p></section> : null}
       </article>
 
       <footer className="site-footer public-footer"><Link className="brand-button" href="/"><Brand /></Link><div className="footer-links"><Link href="/catalogo-whatsapp">Catálogo</Link><Link href="/precos">Preços</Link><Link href="/privacidade">Privacidade</Link><Link href="/termos">Termos</Link><Link href="/dpa">DPA</Link><Link href="/suporte">Suporte</Link></div><span>© 2026 Umi</span></footer>

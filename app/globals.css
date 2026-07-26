@@ -5239,7 +5239,8 @@ h3 {
 }
 
 .operator-hero .operator-label,
-.operator-wave .operator-label {
+.operator-wave .operator-label,
+.operator-signal-card .operator-label {
   color: #8eb5a8;
 }
 

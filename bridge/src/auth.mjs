@@ -2,12 +2,14 @@ import { BufferJSON, initAuthCreds, proto } from "baileys";
 
 const INTERNAL = "http://umi.internal";
 const TOKEN = process.env.BAILEYS_BRIDGE_TOKEN?.trim() || "";
+const INTERNAL_TIMEOUT_MS = 15_000;
 
 /** Shared-secret auth on every umi.internal call (P1-1). */
-export async function internalFetch(path, init) {
+export async function internalFetch(path, init = {}) {
   const headers = new Headers(init?.headers);
   if (TOKEN) headers.set("authorization", `Bearer ${TOKEN}`);
-  return fetch(`${INTERNAL}${path}`, { ...init, headers });
+  const signal = init.signal ?? AbortSignal.timeout(INTERNAL_TIMEOUT_MS);
+  return fetch(`${INTERNAL}${path}`, { ...init, headers, signal });
 }
 
 export function authObjectKey(connectionId, type, id = "") {
@@ -57,22 +59,45 @@ export async function remoteAuthState(connectionId) {
   const creds = await read(connectionId, "creds") ?? initAuthCreds();
   if (!creds.registered) await write(connectionId, "creds", "", creds);
   const docs = new Map();
+  const loading = new Map();
   let queue = Promise.resolve();
+  let closed = false;
+  let clearPromise = null;
   const enqueue = (task) => {
-    queue = queue.then(task);
-    return queue;
+    const run = queue.catch(() => undefined).then(task);
+    queue = run.catch(() => undefined);
+    return run;
   };
   async function doc(type) {
+    if (closed) return { data: {} };
     let entry = docs.get(type);
     if (!entry) {
-      entry = { data: (await read(connectionId, type)) ?? {} };
-      docs.set(type, entry);
+      const pending = loading.get(type);
+      if (pending) return pending;
+      const load = (async () => {
+        const loaded = { data: (await read(connectionId, type)) ?? {} };
+        if (!closed) docs.set(type, loaded);
+        return loaded;
+      })();
+      loading.set(type, load);
+      try {
+        entry = await load;
+      } finally {
+        if (loading.get(type) === load) loading.delete(type);
+      }
     }
     return entry;
   }
   const saveCreds = (update) => {
+    if (closed) return Promise.resolve();
     if (update && typeof update === "object") Object.assign(creds, update);
-    return enqueue(() => write(connectionId, "creds", "", creds));
+    return enqueue(() => closed ? undefined : write(connectionId, "creds", "", creds));
+  };
+  const retire = async () => {
+    closed = true;
+    docs.clear();
+    loading.clear();
+    await queue;
   };
   return {
     state: {
@@ -86,26 +111,40 @@ export async function remoteAuthState(connectionId) {
           }));
         },
         async set(data) {
+          if (closed) return;
           const types = Object.entries(data);
-          for (const [type, entries] of types) {
+          const pendingEntries = [];
+          for (const [type, values] of types) {
             const entry = await doc(type);
-            for (const [id, value] of Object.entries(entries ?? {})) {
+            for (const [id, value] of Object.entries(values ?? {})) {
               if (value === null) delete entry.data[id];
               else entry.data[id] = value;
             }
+            pendingEntries.push([type, entry.data]);
           }
+          if (closed) return;
           return enqueue(async () => {
-            for (const [type] of types) {
-              await write(connectionId, type, "", docs.get(type).data);
+            if (closed) return;
+            for (const [type, value] of pendingEntries) {
+              await write(connectionId, type, "", value);
             }
           });
         },
         async clear() {
+          if (clearPromise) return clearPromise;
+          closed = true;
           docs.clear();
-          await enqueue(() => clearAuthState(connectionId));
+          loading.clear();
+          const attempt = enqueue(() => clearAuthState(connectionId));
+          clearPromise = attempt.catch((error) => {
+            clearPromise = null;
+            throw error;
+          });
+          return clearPromise;
         },
       },
     },
     saveCreds,
+    retire,
   };
 }

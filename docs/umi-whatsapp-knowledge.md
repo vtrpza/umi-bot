@@ -25,7 +25,7 @@ A Umi foi criada inicialmente para empresas brasileiras de serviços e comércio
 - Conexão guiada do número de WhatsApp pelo painel.
 - Atendimento de mensagens de texto, imagens, voz OGG/Opus e áudios MP3/MP4. AAC/AMR ficam disponíveis na inbox e seguem para uma pessoa no MVP.
 - Catálogo de produtos com fotos reais, preço, opções e disponibilidade.
-- Respostas com texto, fotos cadastradas ou áudio com voz de IA.
+- Respostas em texto e fotos cadastradas. O agente entende mensagens de voz e áudios compatíveis recebidos, mas não envia resposta de voz no piloto.
 - Base de conhecimento com arquivos PDF, DOCX, TXT e Markdown.
 - Até três perguntas de qualificação, feitas de forma natural.
 - Respostas apoiadas nos materiais enviados pela empresa.
@@ -119,7 +119,7 @@ Sim. O cliente pode enviar uma imagem, mensagem de voz OGG/Opus ou áudio MP3/MP
 
 ### A Umi envia fotos e responde em áudio?
 
-Sim. Ela pode enviar fotos reais cadastradas com preço e disponibilidade confirmados, além de responder com voz de IA. Antes do primeiro áudio, a conversa informa que a voz é gerada por IA. A Umi não gera imagens.
+Ela pode enviar fotos reais cadastradas com os dados informados pela empresa. No piloto, as respostas automáticas são em texto; mensagens de voz e áudios compatíveis recebidos são entendidos, mas a Umi não envia resposta de voz. A Umi não gera imagens.
 
 ### O cliente pode comprar e pagar pelo bot?
 
@@ -127,7 +127,7 @@ Não no MVP. A Umi apresenta produtos e pode chamar uma pessoa, mas não mantém
 
 ### Posso assumir uma conversa?
 
-Sim. A equipe acompanha a inbox, assume a conversa e pode devolvê-la ao agente depois.
+Sim. O proprietário acompanha a inbox, assume a conversa e pode devolvê-la ao agente depois.
 
 ### O que acontece quando acabam as respostas do plano?
 

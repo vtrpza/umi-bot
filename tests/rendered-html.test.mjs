@@ -68,19 +68,20 @@ test("renderiza a landing comercial e os headers de segurança", async () => {
 
   const html = await response.text();
   assert.match(html, /<html lang="pt-BR">/i);
-  assert.match(html, /<title>Agente de IA para WhatsApp que atende e qualifica \| Umi<\/title>/i);
-  assert.match(html, /Seu WhatsApp responde clientes, qualifica oportunidades/);
-  assert.match(html, /Criar meu agente grátis/);
-  assert.match(html, /Conexão guiada/);
-  assert.match(html, /IA da OpenAI/);
-  assert.match(html, /Você assume quando quiser/);
-  assert.match(html, /R\$<\/small>394,68/);
-  assert.doesNotMatch(html, /API oficial da Meta|WhatsApp oficial|homologa(?:ção|cao)|Baileys|WhatsApp em breve|consultar_agenda|Clínica Aurora|react-loading-skeleton/i);
+  assert.match(html, /<title>IA no WhatsApp com controle humano \| Umi<\/title>/i);
+  assert.match(html, /A Umi responde primeiro/);
+  assert.match(html, /Participar do piloto/);
+  assert.match(html, /Piloto assistido/);
+  assert.match(html, /cinco passos/);
+  assert.match(html, /fila humana/);
+  assert.match(html, /R\$<\/small><strong>394,68<\/strong>/);
+  assert.doesNotMatch(html, /Criar meu agente grátis|Mais escolhido|integração oficial|responde com voz|responde em áudio|voz de IA|fontes aprovadas|API oficial da Meta|WhatsApp oficial|homologa(?:ção|cao)|Baileys|WhatsApp em breve|consultar_agenda|Clínica Aurora|react-loading-skeleton/i);
 });
 
 test("publica preços, páginas SEO, robots, sitemap e manifest", async () => {
   for (const path of [
     "/precos",
+    "/catalogo-whatsapp",
     "/agente-ia-whatsapp",
     "/chatbot-whatsapp",
     "/whatsapp",
@@ -137,8 +138,9 @@ test("mantém APIs privadas sem sessão e protege /app", async () => {
 });
 
 test("usa persistência tenant-bound e remove os contratos anônimos do PoC", async () => {
-  const [page, auth, api, worker, schema, packageJson] = await Promise.all([
+  const [landing, experience, auth, api, worker, schema, packageJson] = await Promise.all([
     readFile(new URL("app/page.tsx", root), "utf8"),
+    readFile(new URL("app/_components/umi-experience.tsx", root), "utf8"),
     readFile(new URL("worker/auth.ts", root), "utf8"),
     readFile(new URL("worker/api.ts", root), "utf8"),
     readFile(new URL("worker/index.ts", root), "utf8"),
@@ -147,10 +149,11 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
   ]);
 
   for (const step of ["Negócio", "Conhecimento", "Comportamento", "Teste", "WhatsApp"])
-    assert.match(page, new RegExp(step));
+    assert.match(experience, new RegExp(step));
   for (const endpoint of ["/api/me", "/api/agent/test", "/api/agent/knowledge", "/api/conversations"])
-    assert.match(page, new RegExp(endpoint));
-  assert.doesNotMatch(page, /\/api\/agent\/chat|knowledgeToken|localStorage/);
+    assert.match(experience, new RegExp(endpoint));
+  assert.doesNotMatch(landing, /UmiExperience|\/api\/me|dashboard-skeleton/);
+  assert.doesNotMatch(experience, /\/api\/agent\/chat|knowledgeToken|localStorage/);
   assert.match(auth, /__Host-umi_session/);
   assert.match(auth, /httpOnly:\s*true/);
   assert.match(auth, /secure:\s*true/);
@@ -159,8 +162,8 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
   assert.match(api, /idempotency-key/);
   assert.match(api, /new ReadableStream<Uint8Array>/);
   assert.match(api, /content_expires_at > unixepoch\(\) \* 1000/);
-  assert.match(page, /"idempotency-key": idempotencyKey/);
-  assert.match(page, /usedReplies/);
+  assert.match(experience, /"idempotency-key": idempotencyKey/);
+  assert.match(experience, /usedReplies/);
   assert.match(worker, /processIntegrationBatch/);
   assert.match(worker, /runScheduledMaintenance/);
   assert.match(worker, /function isPrivateAppPath/);
@@ -183,4 +186,5 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
   await access(new URL("public/favicon.ico", root));
   await access(new URL("public/umi-mark.png", root));
+  await access(new URL("public/umi-social-card.svg", root));
 });

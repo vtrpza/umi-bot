@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { UmiExperience } from "../../page";
+import { UmiExperience } from "../../_components/umi-experience";
 
 export const metadata: Metadata = {
   title: "Painel",

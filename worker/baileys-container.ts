@@ -7,7 +7,7 @@ const outbound: OutboundHandler<Env> = async (request, env) => {
   return auth ?? handleBaileysInternalRequest(request, env);
 };
 
-type SessionHealth = { id: string; status: string; silentSeconds: number };
+type SessionHealth = { id: string; status: string; silentSeconds: number; socketOpen: boolean };
 
 export class BaileysBridgeContainer extends Container<Env> {
   defaultPort = 8080;
@@ -15,50 +15,63 @@ export class BaileysBridgeContainer extends Container<Env> {
   enableInternet = true;
   pingEndpoint = "/health";
 
-  private envVarsReady = false;
+  constructor(ctx: DurableObjectState<object>, env: Env) {
+    super(ctx, env);
+    this.envVars = { BAILEYS_BRIDGE_TOKEN: env.BAILEYS_BRIDGE_TOKEN?.trim() ?? "" };
+  }
 
   static outboundByHost = { "umi.internal": outbound };
 
-  override fetch(request: Request): Promise<Response> {
-    // Inject the bridge shared-secret into the container env before it starts.
-    if (!this.envVarsReady) {
-      this.envVars = { BAILEYS_BRIDGE_TOKEN: this.env.BAILEYS_BRIDGE_TOKEN ?? "" };
-      this.envVarsReady = true;
-    }
-    return super.fetch(request);
-  }
-
   override async onStart(): Promise<void> {
+    this.deleteSchedules("heartbeat");
     await this.schedule(300, "heartbeat");
   }
 
-  /** P0-5: periodic liveness check. Detects silently hung sockets (connected but
-   *  no traffic) and force-reconnects them. Skips when no sessions exist so it
-   *  never wakes a sleeping container. */
+  /** Reconciles D1's desired sessions with the in-memory bridge process. */
   async heartbeat(): Promise<void> {
     try {
       const active = await this.env.DB?.prepare(
         `SELECT 1 AS active FROM whatsapp_connections
-         WHERE provider = 'baileys' AND status = 'connected' LIMIT 1`,
+         WHERE provider = 'baileys' AND status IN ('pending', 'connected') LIMIT 1`,
       ).first<number>("active");
       if (active) {
+        const expected = (await this.env.DB?.prepare(
+          `SELECT id FROM whatsapp_connections
+           WHERE provider = 'baileys' AND status IN ('pending', 'connected')
+           ORDER BY created_at LIMIT 10`,
+        ).all<{ id: string }>())?.results ?? [];
         const response = await this.containerFetch("http://container/health");
         if (response.ok) {
           const { sessions = [] } = await response.json<{ sessions?: SessionHealth[] }>();
-          for (const session of sessions) {
-            if (session.status === "connected" && session.silentSeconds > 600) {
-              await this.containerFetch(
-                `http://container/sessions/${session.id}/restart`,
-                { method: "POST" },
-              ).catch(() => undefined);
+          const current = new Map(sessions.map((session) => [session.id, session]));
+          for (const row of expected) {
+            const session = current.get(row.id);
+            const path = `/sessions/${encodeURIComponent(row.id)}`;
+            if (!session) {
+              await this.containerFetch(`http://container${path}/start`, { method: "POST" })
+                .catch((error) => console.error(JSON.stringify({
+                  event: "baileys_session_restore_failed",
+                  name: error instanceof Error ? error.name : "unknown",
+                })));
+            } else if (
+              (session.status === "connected" && (!session.socketOpen || session.silentSeconds > 600))
+              || (session.status === "reconnecting" && !session.socketOpen && session.silentSeconds > 300)
+            ) {
+              await this.containerFetch(`http://container${path}/restart`, { method: "POST" })
+                .catch((error) => console.error(JSON.stringify({
+                  event: "baileys_session_restart_failed",
+                  name: error instanceof Error ? error.name : "unknown",
+                })));
             }
           }
         }
       }
     } catch (error) {
       console.error(JSON.stringify({ event: "baileys_heartbeat_failed", name: error instanceof Error ? error.name : "unknown" }));
+    } finally {
+      this.deleteSchedules("heartbeat");
+      await this.schedule(300, "heartbeat");
     }
-    await this.schedule(300, "heartbeat");
   }
 
   override async onActivityExpired(): Promise<void> {
