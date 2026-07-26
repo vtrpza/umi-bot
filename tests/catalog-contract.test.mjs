@@ -38,10 +38,13 @@ test("resposta de catálogo descarta texto livre e relê dados confirmados", () 
   assert.match(router, /suffix \? `out:\$\{row\.message_id\}:\$\{suffix\}`/);
   assert.match(router, /fallbackId[\s\S]*\["sent", "delivered", "read"\]\.includes\(fallbackStatus/);
   assert.match(router, /row\.disclosure_sent_at === null[\s\S]*"catalog-disclosure"[\s\S]*row\.disclosure_sent_at = Date\.now\(\)/);
+  assert.match(router, /status IN \('pending', 'sent', 'delivered', 'read'\)[\s\S]*substr\(id, -length\(\?3\)\) = \?3/);
+  assert.match(router, /contextualReply \?\? fallbackText, "catalog-repeat"/);
+  assert.match(router, /\[Produto já exibido: \$\{shownProductId\}\]/);
   assert.match(router, /hasWhatsAppMediaSignature\(signature, file\.type\)/);
   assert.match(router, /current\.length !== products\.length/);
   assert.match(router, /products\.length !== result\.decision\.productIds\.length/);
-  assert.match(router, /if \(products\.length\) \{[\s\S]*sendCatalogReplies\(db, env, event, row, products\)/);
+  assert.match(router, /if \(products\.length\) \{[\s\S]*sendCatalogReplies\(db, env, event, row, products, replyText\)/);
   assert.doesNotMatch(router, /Aqui estão os dados confirmados deste item/);
   assert.match(api, /const latestCatalog = await catalogRows/);
   assert.match(api, /result\.decision\.replyText = products\.map\(productTestLine\)\.join/);

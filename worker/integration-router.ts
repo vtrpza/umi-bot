@@ -2860,6 +2860,7 @@ async function sendCatalogReplies(
   event: IntegrationEvent,
   row: InboundRow,
   products: CatalogRow[],
+  contextualReply: string | null,
 ): Promise<boolean> {
   if (!products.length) return false;
   const fallbackId = `out:${row.message_id}:catalog-fallback`;
@@ -2890,6 +2891,26 @@ async function sendCatalogReplies(
     if (!disclosed) return true;
     row.disclosure_sent_at = Date.now();
   }
+  const sendable: CatalogRow[] = [];
+  for (const product of current) {
+    const suffix = `:product:${product.id}`;
+    const alreadySent = await db.prepare(
+      `SELECT 1 AS found FROM messages
+       WHERE workspace_id = ?1 AND conversation_id = ?2 AND direction = 'outbound'
+         AND type = 'image' AND status IN ('pending', 'sent', 'delivered', 'read')
+         AND content_expires_at > unixepoch() * 1000
+         AND substr(id, -length(?3)) = ?3 AND id <> ?4 LIMIT 1`,
+    ).bind(event.workspaceId, row.conversation_id, suffix, `out:${row.message_id}${suffix}`).first<number>("found");
+    if (!alreadySent) sendable.push(product);
+  }
+  if (!sendable.length) {
+    await sendWhatsAppReply(db, env, event, row, contextualReply ?? fallbackText, "catalog-repeat");
+    return true;
+  }
+  if (sendable.length < current.length && contextualReply) {
+    const replied = await sendWhatsAppReply(db, env, event, row, contextualReply, "catalog-context");
+    if (!replied) return true;
+  }
   const prepared: Array<{
     product: CatalogRow;
     file: Blob;
@@ -2897,7 +2918,7 @@ async function sendCatalogReplies(
     copyBytes: ArrayBuffer | null;
   }> = [];
   try {
-    for (const product of current) {
+    for (const product of sendable) {
       const extension = product.image_media_type === "image/png" ? "png" : "jpg";
       const messageMediaKey = `workspace/${event.workspaceId}/messages/${row.message_id}/outbound-product-${product.id}.${extension}`;
       const existingCopy = await env.MEDIA.get(messageMediaKey);
@@ -3269,7 +3290,7 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
   }
 
   const historyRows = (await db.prepare(
-    `SELECT id, direction, type, body FROM messages WHERE workspace_id = ?1 AND conversation_id = ?2
+    `SELECT id, direction, type, body, status FROM messages WHERE workspace_id = ?1 AND conversation_id = ?2
        AND type IN ('text', 'image', 'audio') AND body IS NOT NULL
        AND status NOT IN ('failed', 'send_unknown', 'ignored')
        AND (content_expires_at IS NULL OR content_expires_at > unixepoch() * 1000)
@@ -3281,11 +3302,17 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
     row.conversation_id,
     row.provider_timestamp ?? row.message_created_at,
     row.message_created_at,
-  ).all<{ id: string; direction: "inbound" | "outbound"; type: string; body: string }>()).results.reverse();
-  const history: AgentMessage[] = historyRows.map((item) => ({
-    role: item.direction === "inbound" ? "user" : "assistant",
-    text: item.body,
-  }));
+  ).all<{ id: string; direction: "inbound" | "outbound"; type: string; body: string; status: string }>()).results.reverse();
+  const history: AgentMessage[] = historyRows.map((item) => {
+    const shownProductId = item.direction === "outbound" && item.type === "image"
+      && ["sent", "delivered", "read"].includes(item.status)
+      ? item.id.match(/:product:([A-Za-z0-9_-]+)$/)?.[1]
+      : null;
+    return {
+      role: item.direction === "inbound" ? "user" : "assistant",
+      text: shownProductId ? `[Produto já exibido: ${shownProductId}]\n${item.body}` : item.body,
+    };
+  });
   if (row.message_type === "image" && inboundMedia) {
     const currentIndex = historyRows.findIndex((item) => item.id === row.message_id);
     if (currentIndex >= 0) {
@@ -3333,7 +3360,7 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
     }
     const replyText = result.decision.replyText;
     if (products.length) {
-      const sent = await sendCatalogReplies(db, env, event, row, products);
+      const sent = await sendCatalogReplies(db, env, event, row, products, replyText);
       if (!sent) {
         await automaticHandoff(db, event.workspaceId!, row.conversation_id, "catalog_selection_stale", event.entityId);
       }

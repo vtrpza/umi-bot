@@ -281,6 +281,8 @@ test("envia imagem moderada e só libera indisponível em consulta direta", { co
     });
     assert.match(responseBody.instructions, /backend relê os IDs/);
     assert.match(responseBody.instructions, /fora do catálogo/);
+    assert.match(responseBody.instructions, /Produto já exibido/);
+    assert.match(responseBody.instructions, /continue naturalmente/);
     assert.match(responseBody.instructions, /VEST-AZ-M/);
 
     const direct = await runAgentDecision(env, {
