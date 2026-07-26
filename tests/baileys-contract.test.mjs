@@ -91,6 +91,17 @@ test("pairing code offers a QR-free path validated to Brazilian numbers", () => 
   assert.match(page, /api\/whatsapp\/connect\/pair/);
 });
 
+test("connection recovery stays progress and cannot leave a stale error", () => {
+  assert.doesNotMatch(page, /Reconectando o WhatsApp/);
+  assert.match(page, /status\.status === "reconnecting"[\s\S]{0,160}setWhatsappError\(""\)/);
+  assert.match(page, /if \(response\.status === 409\) return null/);
+  assert.match(page, /status\.method === "qr"[\s\S]{0,200}completeQrConnection\(\)/);
+  assert.match(page, /window\.setTimeout\(\(\) => void poll\(\), 2_000\)/);
+  assert.doesNotMatch(page, /setInterval\(\(\) => void poll\(\), 2_000\)/);
+  assert.match(page, /title: "Finalizando a conexão"/);
+  assert.match(page, /data-state=\{whatsappError \? "error" : whatsappState\}/);
+});
+
 test("workspace realtime stays authenticated and D1 remains the snapshot source", () => {
   assert.match(config, /WORKSPACE_REALTIME/);
   assert.match(realtime, /acceptWebSocket\(server\)/);

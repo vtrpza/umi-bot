@@ -10,6 +10,7 @@ type Role = "assistant" | "user";
 type AgentStatus = "draft" | "active" | "paused";
 type LiveState = "syncing" | "live" | "reconnecting" | "offline";
 type LiveResource = "account" | "connection" | "conversations" | "messages";
+type WhatsappState = "idle" | "connecting" | "qr" | "finalizing" | "reconnecting" | "connected" | "disconnecting" | "error";
 
 type Message = {
   role: Role;
@@ -210,6 +211,15 @@ async function responseError(response: Response): Promise<string> {
   }
 }
 
+async function completeQrConnection(): Promise<{ displayPhone?: string | null } | null> {
+  const response = await fetch("/api/whatsapp/connect/complete", { method: "POST", credentials: "include" });
+  if (response.status === 409) return null;
+  if (!response.ok) throw new Error(await responseError(response));
+  const payload = (await response.json()) as { connected?: boolean; displayPhone?: string | null };
+  if (!payload.connected) throw new Error("O WhatsApp não confirmou a conexão.");
+  return payload;
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -338,6 +348,24 @@ function maskBrPhone(value: string) {
   return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
 }
 
+function formatWhatsappPhone(value: string) {
+  const digits = value.replace(/\D/g, "");
+  return digits.startsWith("55") ? `+55 ${maskBrPhone(digits.slice(2))}` : value;
+}
+
+function whatsappStatusCopy(state: WhatsappState, error: string, mode: "qr" | "code", qr: string | null, code: string | null, phone: string) {
+  if (state === "connected") return { title: "WhatsApp conectado", detail: phone ? `${formatWhatsappPhone(phone)} está pronto para receber mensagens.` : "Seu número está pronto para receber mensagens.", label: "Conectado" };
+  if (state === "finalizing") return { title: "Finalizando a conexão", detail: "Confirmação recebida. O WhatsApp pode reiniciar uma vez enquanto sincronizamos seu número.", label: "Finalizando" };
+  if (state === "reconnecting") return { title: "Verificando a conexão", detail: "Não conseguimos confirmar o status agora. Continuaremos tentando automaticamente.", label: "Tentando novamente" };
+  if (state === "disconnecting") return { title: "Desconectando o WhatsApp", detail: "Estamos pausando as respostas automáticas deste número.", label: "Desconectando" };
+  if (error) return { title: "A conexão precisa de atenção", detail: "Revise a mensagem abaixo e tente novamente.", label: "Atenção" };
+  if (mode === "code" && code) return { title: "Digite o código no WhatsApp", detail: "Use o código abaixo em Aparelhos conectados para confirmar este número.", label: "Aguardando" };
+  if (mode === "qr" && qr) return { title: "Confirme no seu WhatsApp", detail: "Leia o QR Code abaixo em Aparelhos conectados.", label: "Aguardando" };
+  if (mode === "code" && state === "qr") return { title: "Informe seu número abaixo", detail: "Vamos gerar um código para você digitar no WhatsApp.", label: "Aguardando número" };
+  if (state === "connecting") return { title: "Preparando a conexão", detail: "Estamos abrindo uma sessão segura. Isso costuma levar alguns segundos.", label: "Preparando" };
+  return { title: "Conecte seu número de atendimento", detail: "A conexão é guiada e leva cerca de um minuto.", label: "Não conectado" };
+}
+
 type ConversationStatusTone = "teal" | "amber" | "gray" | "red";
 
 function conversationStatus(mode: Conversation["mode"], optedOutAt?: number | null): { label: string; tone: ConversationStatusTone } {
@@ -459,9 +487,10 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   const [testInput, setTestInput] = useState("");
   const [typing, setTyping] = useState(false);
   const [chatError, setChatError] = useState("");
-  const [whatsappState, setWhatsappState] = useState<"idle" | "connecting" | "qr" | "reconnecting" | "connected" | "error">("idle");
+  const [whatsappState, setWhatsappState] = useState<WhatsappState>("idle");
   const [whatsappMethod, setWhatsappMethod] = useState<"qr" | "embedded_signup" | null>(null);
   const [whatsappQr, setWhatsappQr] = useState<string | null>(null);
+  const [whatsappDisplayPhone, setWhatsappDisplayPhone] = useState("");
   const [whatsappError, setWhatsappError] = useState("");
   const [agentStatus, setAgentStatus] = useState<AgentStatus>("draft");
   const [liveState, setLiveState] = useState<LiveState>("syncing");
@@ -470,6 +499,9 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   const [pairPhone, setPairPhone] = useState("");
   const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [requestingCode, setRequestingCode] = useState(false);
+  const whatsappFlowRef = useRef(0);
+  const whatsappMutatingRef = useRef(false);
+  const pairingRequestRef = useRef(0);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [inboxCounts, setInboxCounts] = useState<ConversationCounts>({ all: 0, bot: 0, human: 0, closed: 0 });
   const [inboxNextCursor, setInboxNextCursor] = useState<string | null>(null);
@@ -547,6 +579,9 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
         ? "Reconectando"
         : "Sem sinal";
   const liveStateTone = liveState === "live" ? "live" : liveState === "offline" ? "offline" : "waiting";
+  const whatsappStatus = whatsappStatusCopy(whatsappState, whatsappError, pairingMode, whatsappQr, pairingCode, whatsappDisplayPhone);
+  const whatsappInProgress = ["connecting", "qr", "finalizing", "reconnecting", "disconnecting"].includes(whatsappState);
+  const showWhatsappPairing = !["connected", "finalizing", "reconnecting", "disconnecting"].includes(whatsappState);
 
   const localConversationCounts = useMemo(() => ({
     all: conversations.length,
@@ -626,13 +661,14 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   useEffect(() => {
     if (initialView === "landing") return;
     const controller = new AbortController();
+    const whatsappFlow = whatsappFlowRef.current;
     fetch("/api/me", { signal: controller.signal, credentials: "include" }).then(async (meResponse) => {
       if (meResponse.status === 401) {
         window.location.assign("/login");
         return null;
       }
       if (!meResponse.ok) throw new Error(await responseError(meResponse));
-       const me = (await meResponse.json()) as { user: { isSuper: boolean }; access: { tier: "super" | "customer"; unlimited: boolean }; agent: { name: string; companyName: string; businessDescription: string; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null; status?: AgentStatus }; whatsapp: { status?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } } };
+       const me = (await meResponse.json()) as { user: { isSuper: boolean }; access: { tier: "super" | "customer"; unlimited: boolean }; agent: { name: string; companyName: string; businessDescription: string; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null; status?: AgentStatus }; whatsapp: { status?: string; display_phone?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } } };
       const [knowledgeResponse, catalogResponse] = await Promise.all([
         fetch("/api/agent/knowledge", { signal: controller.signal, credentials: "include" }),
         fetch("/api/catalog", { signal: controller.signal, credentials: "include" }),
@@ -651,7 +687,10 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
       setQualificationQuestions(agent.qualificationQuestions.length ? agent.qualificationQuestions.slice(0, 3) : ["", "", ""]);
        setSources(knowledge.files.map((file) => ({ id: file.id, fileId: file.fileId, name: file.name, status: file.status === "ready" ? "ready" : file.status === "failed" ? "error" : "indexing" })));
        setProducts(catalog.products ?? []);
-       setWhatsappState(payload.me.whatsapp?.status === "connected" ? "connected" : "idle");
+       if (!whatsappMutatingRef.current && whatsappFlow === whatsappFlowRef.current) {
+         setWhatsappState(payload.me.whatsapp?.status === "connected" ? "connected" : "idle");
+         setWhatsappDisplayPhone(payload.me.whatsapp?.display_phone ?? "");
+       }
        setAgentStatus(payload.me.agent.status ?? "draft");
       setCurrentPlan(payload.me.workspace.planCode ?? "trial");
       setIsSuper(payload.me.user.isSuper && payload.me.access.tier === "super" && payload.me.access.unlimited);
@@ -676,47 +715,68 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   useEffect(() => {
     if (whatsappMethod !== "qr" || ["idle", "connected", "error"].includes(whatsappState)) return;
     let stopped = false;
+    let timer = 0;
+    const flow = whatsappFlowRef.current;
+    const isStale = () => stopped || flow !== whatsappFlowRef.current;
     const poll = async () => {
       try {
         const response = await fetch("/api/whatsapp/connect/status", { credentials: "include", cache: "no-store" });
+        if (response.status === 401) {
+          window.location.assign("/login");
+          return;
+        }
         if (!response.ok) throw new Error(await responseError(response));
         const status = (await response.json()) as {
           status?: string;
           connected?: boolean;
           qr?: string | null;
-          pairingCode?: string | null;
+          displayPhone?: string | null;
           error?: string | null;
         };
-        if (stopped) return;
+        if (isStale()) return;
         setWhatsappQr(status.qr ?? null);
-        setPairingCode(status.pairingCode ?? null);
+        if (status.displayPhone) setWhatsappDisplayPhone(status.displayPhone);
         if (status.connected || status.status === "connected") {
-          const completed = await fetch("/api/whatsapp/connect/complete", { method: "POST", credentials: "include" });
-          if (!completed.ok) throw new Error(await responseError(completed));
+          setPairingCode(null);
+          const completed = await completeQrConnection();
+          if (isStale()) return;
+          if (!completed) {
+            setWhatsappState("finalizing");
+            setWhatsappError("");
+            return;
+          }
+          if (completed.displayPhone) setWhatsappDisplayPhone(completed.displayPhone);
           setWhatsappState("connected");
           setWhatsappError("");
           toast.success("WhatsApp conectado com sucesso.");
         } else if (status.status === "reconnecting") {
+          setPairingCode(null);
           setWhatsappState("reconnecting");
-          setWhatsappError(status.error ?? "Reconectando o WhatsApp…");
+          setWhatsappError("");
         } else if (status.status === "failed") {
+          setPairingCode(null);
           setWhatsappState("error");
           setWhatsappError(status.error ?? "Não foi possível conectar o WhatsApp.");
+        } else if (status.status === "disconnected") {
+          setPairingCode(null);
+          setWhatsappState("idle");
+          setWhatsappDisplayPhone("");
         } else {
           setWhatsappState(status.qr ? "qr" : "connecting");
         }
-      } catch (error) {
-        if (!stopped) {
+      } catch {
+        if (!isStale()) {
           setWhatsappState("reconnecting");
-          setWhatsappError(error instanceof Error ? error.message : "A conexão está sendo restabelecida.");
+          setWhatsappError("");
         }
+      } finally {
+        if (!isStale()) timer = window.setTimeout(() => void poll(), 2_000);
       }
     };
     void poll();
-    const interval = window.setInterval(() => void poll(), 2_000);
     return () => {
       stopped = true;
-      window.clearInterval(interval);
+      window.clearTimeout(timer);
     };
   }, [whatsappMethod, whatsappState]);
 
@@ -807,6 +867,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
     const resources: LiveResource[] = ["account", "connection", "conversations", "messages"];
 
     const refreshAccount = async () => {
+      const flow = whatsappFlowRef.current;
       const response = await fetch("/api/me", { credentials: "include", cache: "no-store" });
       if (response.status === 401) {
         window.location.assign("/login");
@@ -817,12 +878,17 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
         user: { isSuper: boolean };
         access: { tier: "super" | "customer"; unlimited: boolean };
         agent?: { status?: AgentStatus };
-        whatsapp?: { status?: string } | null;
+        whatsapp?: { status?: string; display_phone?: string } | null;
         workspace?: { planCode?: string };
         usage?: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } };
-      };
-      setAgentStatus(payload.agent?.status ?? "draft");
-      setWhatsappState(payload.whatsapp?.status === "connected" ? "connected" : "idle");
+       };
+       if (stopped || whatsappMutatingRef.current || flow !== whatsappFlowRef.current) return;
+       setAgentStatus(payload.agent?.status ?? "draft");
+       if (payload.whatsapp?.display_phone) setWhatsappDisplayPhone(payload.whatsapp.display_phone);
+       if (payload.whatsapp?.status === "connected") {
+         setWhatsappState("connected");
+         setWhatsappError("");
+       }
       setCurrentPlan(payload.workspace?.planCode ?? "trial");
       setIsSuper(payload.user.isSuper && payload.access.tier === "super" && payload.access.unlimited);
       if (payload.usage) {
@@ -834,20 +900,50 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
     };
 
     const refreshConnection = async () => {
+      const flow = whatsappFlowRef.current;
       const response = await fetch("/api/whatsapp/connect/status", { credentials: "include", cache: "no-store" });
       if (response.status === 401) {
         window.location.assign("/login");
         throw new Error("session_expired");
       }
       if (!response.ok) throw new Error(await responseError(response));
-      const status = (await response.json()) as { status?: string; connected?: boolean; qr?: string | null; pairingCode?: string | null };
+      const status = (await response.json()) as { method?: "qr" | "embedded_signup"; status?: string; connected?: boolean; qr?: string | null; displayPhone?: string | null; error?: string | null };
+      if (stopped || whatsappMutatingRef.current || flow !== whatsappFlowRef.current) return;
+      if (status.method) setWhatsappMethod(status.method);
       setWhatsappQr(status.qr ?? null);
-      setPairingCode(status.pairingCode ?? null);
-      if (status.connected || status.status === "connected") setWhatsappState("connected");
-      else if (status.status === "reconnecting") setWhatsappState("reconnecting");
-      else if (status.qr) setWhatsappState("qr");
-      else if (status.status === "failed" || status.status === "error") setWhatsappState("error");
-      else setWhatsappState("idle");
+      if (status.displayPhone) setWhatsappDisplayPhone(status.displayPhone);
+      if (status.connected || status.status === "connected") {
+        setPairingCode(null);
+        if (status.method === "qr") {
+          setWhatsappState("reconnecting");
+          setWhatsappError("");
+          const completed = await completeQrConnection();
+          if (stopped || whatsappMutatingRef.current || flow !== whatsappFlowRef.current) return;
+          if (!completed) {
+            setWhatsappState("finalizing");
+            return;
+          }
+          if (completed.displayPhone) setWhatsappDisplayPhone(completed.displayPhone);
+        }
+        setWhatsappState("connected");
+        setWhatsappError("");
+      } else if (status.status === "reconnecting") {
+        setPairingCode(null);
+        setWhatsappState("reconnecting");
+        setWhatsappError("");
+      } else if (status.qr) {
+        setWhatsappState("qr");
+      } else if (status.status === "failed" || status.status === "error") {
+        setPairingCode(null);
+        setWhatsappState("error");
+        setWhatsappError(status.error ?? "Não foi possível conectar o WhatsApp.");
+      } else if (status.status === "disconnected") {
+        setPairingCode(null);
+        setWhatsappState("idle");
+        setWhatsappDisplayPhone("");
+      } else {
+        setWhatsappState("connecting");
+      }
     };
 
     const refreshConversations = async () => {
@@ -1109,10 +1205,17 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   }
 
   async function connectWhatsapp(): Promise<"qr" | "embedded_signup" | null> {
+    const flow = whatsappFlowRef.current + 1;
+    whatsappFlowRef.current = flow;
+    whatsappMutatingRef.current = true;
+    setWhatsappMethod(null);
     setWhatsappState("connecting");
     setWhatsappError("");
+    setWhatsappQr(null);
+    setPairingCode(null);
     try {
       const response = await fetch("/api/whatsapp/connect/start", { method: "POST", credentials: "include" });
+      if (flow !== whatsappFlowRef.current) return null;
       if (!response.ok) throw new Error(await responseError(response));
       const payload = (await response.json()) as {
         method?: "qr" | "embedded_signup";
@@ -1122,12 +1225,29 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
         connected?: boolean;
         status?: string;
         qr?: string | null;
+        displayPhone?: string | null;
       };
+      if (flow !== whatsappFlowRef.current) return null;
       if (payload.method !== "qr" && payload.method !== "embedded_signup") {
         throw new Error("A conexão do WhatsApp não está disponível.");
       }
       setWhatsappMethod(payload.method);
+      if (payload.displayPhone) setWhatsappDisplayPhone(payload.displayPhone);
       if (payload.connected || payload.status === "connected") {
+        if (payload.method === "qr") {
+          try {
+            const completed = await completeQrConnection();
+            if (flow !== whatsappFlowRef.current) return null;
+            if (!completed) {
+              setWhatsappState("finalizing");
+              return payload.method;
+            }
+            if (completed.displayPhone) setWhatsappDisplayPhone(completed.displayPhone);
+          } catch {
+            setWhatsappState("reconnecting");
+            return payload.method;
+          }
+        }
         setWhatsappState("connected");
         return payload.method;
       }
@@ -1141,78 +1261,104 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
         throw new Error("A conexão do WhatsApp ainda não está configurada.");
       }
       const sdk = await loadMetaSdk(payload.appId);
+      if (flow !== whatsappFlowRef.current) return null;
       const signup = await runEmbeddedSignup(sdk, payload.loginOptions);
+      if (flow !== whatsappFlowRef.current) return null;
       const completeResponse = await fetch("/api/whatsapp/connect/complete", {
         method: "POST",
         headers: { "content-type": "application/json" },
         credentials: "include",
         body: JSON.stringify({ state: payload.state, code: signup.code, wabaId: signup.wabaId, phoneNumberId: signup.phoneNumberId }),
       });
+      if (flow !== whatsappFlowRef.current) return null;
       if (!completeResponse.ok) throw new Error(await responseError(completeResponse));
-      const completed = (await completeResponse.json()) as { connected?: boolean };
+      const completed = (await completeResponse.json()) as { connected?: boolean; displayPhone?: string | null };
+      if (flow !== whatsappFlowRef.current) return null;
       if (!completed.connected) throw new Error("O WhatsApp não confirmou a conexão.");
+      if (completed.displayPhone) setWhatsappDisplayPhone(completed.displayPhone);
       setWhatsappState("connected");
       toast.success("WhatsApp conectado com sucesso.");
       return payload.method;
     } catch (error) {
+      if (flow !== whatsappFlowRef.current) return null;
       setWhatsappState("error");
       setWhatsappError(error instanceof Error ? error.message : "Não foi possível iniciar a conexão.");
       return null;
+    } finally {
+      if (flow === whatsappFlowRef.current) {
+        whatsappFlowRef.current += 1;
+        whatsappMutatingRef.current = false;
+      }
     }
   }
 
-  async function requestWhatsappPairingCode() {
-    setRequestingCode(true);
-    setWhatsappError("");
+  async function requestWhatsappPairingCode(local: string, request: number) {
     try {
-      const phone = `55${pairPhone.replace(/\D/g, "")}`;
       const response = await fetch("/api/whatsapp/connect/pair", {
         method: "POST",
         headers: { "content-type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ phone }),
+        body: JSON.stringify({ phone: `55${local}` }),
       });
       if (!response.ok) throw new Error(await responseError(response));
       const payload = (await response.json()) as { pairingCode?: string };
       if (!payload.pairingCode) throw new Error("Não foi possível gerar o código.");
+      if (request !== pairingRequestRef.current) return;
       setPairingCode(payload.pairingCode);
     } catch (error) {
+      if (request !== pairingRequestRef.current) return;
       setWhatsappError(error instanceof Error ? error.message : "Não foi possível gerar o código de pareamento.");
-    } finally {
-      setRequestingCode(false);
     }
   }
 
   // Code mode: ensure a session is running, then request a pairing code.
   async function startAndPair() {
     setWhatsappError("");
+    setPairingCode(null);
     const local = pairPhone.replace(/\D/g, "");
     if (!/^(\d{10}|\d{11})$/.test(local)) {
       setWhatsappError("Informe um número brasileiro válido com DDD.");
       return;
     }
-    const method = whatsappMethod !== "qr" || !["qr", "connecting", "reconnecting"].includes(whatsappState)
-      ? await connectWhatsapp()
-      : whatsappMethod;
-    if (method !== "qr") return;
-    await requestWhatsappPairingCode();
+    const request = pairingRequestRef.current + 1;
+    pairingRequestRef.current = request;
+    setRequestingCode(true);
+    try {
+      const method = whatsappMethod !== "qr" || !["qr", "connecting", "finalizing", "reconnecting"].includes(whatsappState)
+        ? await connectWhatsapp()
+        : whatsappMethod;
+      if (request !== pairingRequestRef.current) return;
+      if (method !== "qr") return;
+      await requestWhatsappPairingCode(local, request);
+    } finally {
+      if (request === pairingRequestRef.current) setRequestingCode(false);
+    }
   }
 
   async function disconnectWhatsapp() {
     if (!window.confirm("Desconectar o WhatsApp pausa as respostas automáticas. Deseja continuar?")) return;
-    setWhatsappState("connecting");
+    whatsappFlowRef.current += 1;
+    whatsappMutatingRef.current = true;
+    setWhatsappMethod(null);
+    setPairingMode("qr");
+    setRequestingCode(false);
+    setWhatsappQr(null);
+    setPairingCode(null);
+    pairingRequestRef.current += 1;
+    setWhatsappState("disconnecting");
     setWhatsappError("");
     try {
       const response = await fetch("/api/whatsapp/connect/disconnect", { method: "POST", credentials: "include" });
       if (!response.ok) throw new Error(await responseError(response));
       setWhatsappState("idle");
-      setWhatsappMethod(null);
-      setWhatsappQr(null);
-      setPairingCode(null);
+      setWhatsappDisplayPhone("");
       toast.success("WhatsApp desconectado.");
     } catch (error) {
       setWhatsappState("error");
       setWhatsappError(error instanceof Error ? error.message : "Não foi possível desconectar o WhatsApp.");
+    } finally {
+      whatsappFlowRef.current += 1;
+      whatsappMutatingRef.current = false;
     }
   }
 
@@ -1943,10 +2089,17 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                 <div><span className="eyebrow">Ajustes</span><h1>{isSuper ? "Conexão e acesso" : "Conexão e plano"}</h1><p>{isSuper ? "Gerencie as integrações e acesse a visão operacional da Umi." : "Conecte seu WhatsApp e escolha a franquia adequada ao atendimento."}</p></div><button className="button button-secondary" type="button" disabled={loggingOut} onClick={() => void signOut()}>{loggingOut ? "Saindo…" : "Sair da conta"}</button>
               </header>
               {logoutError ? <p className="inline-error" role="alert">{logoutError}</p> : null}
-              <div className="settings-grid">
-                <section className="settings-card">
-                  <span className="eyebrow">WhatsApp</span><h2>{whatsappReady ? "Número conectado" : "Conexão pendente"}</h2><p>{whatsappReady ? "Acompanhe novas mensagens pela inbox." : "Conecte o número usado no atendimento da sua empresa."}</p><button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>{whatsappReady ? "Ver configuração" : "Conectar WhatsApp"}</button>{whatsappReady ? <button className="button button-secondary" type="button" onClick={() => void disconnectWhatsapp()}>Desconectar</button> : null}{whatsappError ? <p className="inline-error" role="alert">{whatsappError}</p> : null}
-                </section>
+               <div className="settings-grid">
+                 <section className="settings-card">
+                   <span className="eyebrow">WhatsApp</span>
+                   <h2>{whatsappStatus.title}</h2>
+                   <p>{whatsappStatus.detail}</p>
+                   <button className="button button-primary" type="button" onClick={() => { setStep(4); setView("wizard"); }}>
+                     {whatsappReady ? "Ver configuração" : whatsappInProgress ? "Acompanhar conexão" : whatsappState === "error" ? "Corrigir conexão" : "Conectar WhatsApp"}
+                   </button>
+                   {whatsappReady ? <button className="button button-secondary" type="button" onClick={() => void disconnectWhatsapp()}>Desconectar</button> : null}
+                   {whatsappError ? <p className="inline-error" role="alert">{whatsappError}</p> : null}
+                 </section>
                 {isSuper ? <section className="settings-card super-access-card">
                   <span className="eyebrow">Acesso super</span><h2>Features liberadas</h2><p>Sem franquia comercial de respostas ou conhecimento. Limites técnicos, segurança e custos reais continuam sendo registrados.</p>
                   <button className="button button-primary" type="button" onClick={() => window.location.assign("/app/admin")}>Abrir área administrativa</button>
@@ -2323,19 +2476,23 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                 <span className="eyebrow">05 · WhatsApp</span>
                 <h2 id="whatsapp-title">Conecte seu WhatsApp.</h2>
                 <p className="section-lead">Vincule o número de atendimento. A Umi não pede sua senha do WhatsApp.</p>
-                <div className="whatsapp-connect-card">
-                  <span className="whatsapp-mark" aria-hidden="true">W</span>
-                  <div>
-                    <strong>WhatsApp</strong>
-                    <p aria-live="polite">{whatsappState === "connected" ? "Número conectado com sucesso." : whatsappState === "reconnecting" ? "Restabelecendo a conexão…" : whatsappQr || pairingCode ? "Aguardando a confirmação no WhatsApp…" : whatsappState === "connecting" ? "Preparando a conexão…" : "O teste de 14 dias começa após a conexão."}</p>
+                <div className="whatsapp-connect-card" data-state={whatsappError ? "error" : whatsappState}>
+                  <span className="whatsapp-mark" aria-hidden="true">{whatsappState === "connected" ? "✓" : "W"}</span>
+                  <div className="whatsapp-connect-copy" role="status" aria-live="polite" aria-atomic="true">
+                    <strong>{whatsappStatus.title}</strong>
+                    <p>{whatsappStatus.detail}</p>
                   </div>
-                  <button className="button button-primary" type="button" disabled={whatsappState === "connecting" || whatsappState === "connected"} onClick={() => void connectWhatsapp()}>{whatsappState === "connecting" ? "Preparando…" : whatsappState === "connected" ? "Conectado" : whatsappMethod === "qr" && (whatsappQr || pairingCode) ? "Reiniciar" : "Conectar WhatsApp"}</button>
+                  {(whatsappState === "idle" || whatsappState === "error") && (pairingMode === "qr" || whatsappMethod === "embedded_signup") ? (
+                    <button className="button button-primary" type="button" onClick={() => void connectWhatsapp()}>{whatsappState === "error" ? "Tentar novamente" : "Iniciar conexão"}</button>
+                  ) : (
+                    <span className="whatsapp-state-badge"><i aria-hidden="true" />{(whatsappState === "idle" || whatsappState === "error") && pairingMode === "code" && whatsappMethod === "qr" ? "Informe o número" : whatsappStatus.label}</span>
+                  )}
                 </div>
 
-                {whatsappState !== "connected" && (
+                {showWhatsappPairing && whatsappMethod === "qr" && (
                   <div className="pair-method-toggle" role="tablist" aria-label="Método de conexão">
-                    <button role="tab" aria-selected={pairingMode === "qr"} className={pairingMode === "qr" ? "active" : ""} type="button" onClick={() => setPairingMode("qr")}>Ler QR Code</button>
-                    <button role="tab" aria-selected={pairingMode === "code"} className={pairingMode === "code" ? "active" : ""} type="button" onClick={() => setPairingMode("code")}>Digitar código</button>
+                    <button role="tab" aria-selected={pairingMode === "qr"} className={pairingMode === "qr" ? "active" : ""} type="button" onClick={() => { pairingRequestRef.current += 1; setRequestingCode(false); setPairingMode("qr"); setPairingCode(null); setWhatsappError(""); }}>Ler QR Code</button>
+                    <button role="tab" aria-selected={pairingMode === "code"} className={pairingMode === "code" ? "active" : ""} type="button" onClick={() => { setPairingMode("code"); setWhatsappError(""); }}>Digitar código</button>
                   </div>
                 )}
 
@@ -2349,13 +2506,13 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                   </div>
                 ) : null}
 
-                {pairingMode === "code" && whatsappState !== "connected" ? (
+                {pairingMode === "code" && showWhatsappPairing && whatsappMethod === "qr" ? (
                   <div className="whatsapp-pair-code" aria-labelledby="whatsapp-pair-title">
                     <h3 id="whatsapp-pair-title">Conectar com código</h3>
                     <p className="muted">Ideal para quem está no celular: informe o número e mostraremos um código de 8 dígitos para digitar no WhatsApp.</p>
                     <label className="field">
                       <span>Número do WhatsApp</span>
-                      <input type="tel" inputMode="numeric" autoComplete="tel" placeholder="(11) 91234-5678" value={pairPhone} onChange={(event) => setPairPhone(maskBrPhone(event.target.value))} />
+                       <input type="tel" inputMode="numeric" autoComplete="tel" placeholder="(11) 91234-5678" value={pairPhone} disabled={requestingCode} onChange={(event) => { pairingRequestRef.current += 1; setPairPhone(maskBrPhone(event.target.value)); setPairingCode(null); setWhatsappError(""); }} />
                     </label>
                     {pairingCode ? (
                       <div className="pairing-code-display" role="status">
@@ -2370,10 +2527,10 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                 ) : null}
 
                 {whatsappError && <p className="inline-error" role="alert">{whatsappError}</p>}
-                <div className="connection-notes">
+                {showWhatsappPairing ? <div className="connection-notes">
                   <h3>Antes de conectar</h3>
                   <ul><li>Use um número brasileiro (+55) dedicado ao atendimento.</li><li>Mantenha o celular conectado à internet durante a configuração.</li><li>Fora da janela de atendimento de 24 horas, mensagens livres são bloqueadas.</li><li>Você pode assumir qualquer conversa pela inbox.</li></ul>
-                </div>
+                </div> : null}
               </section>
             )}
           </div>
