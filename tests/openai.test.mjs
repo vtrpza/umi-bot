@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  generateAgentDraft,
   runAgentDecision,
   synthesizeSpeech,
   supportsAudioTranscription,
@@ -22,6 +23,88 @@ const agent = {
   instructions: "Não prometa disponibilidade.",
   qualificationQuestions: ["Qual serviço você precisa?"],
 };
+
+test("gera rascunho estrito, moderado e sem identificador pessoal", { concurrency: false }, async () => {
+  const originalFetch = globalThis.fetch;
+  let sent;
+  let invalid = false;
+  const calls = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    calls.push(url);
+    const body = JSON.parse(String(init.body));
+    if (url.endsWith("/moderations")) {
+      assert.equal(body.input, "Atendimento de manutenção residencial.");
+      return Response.json({ results: [{ flagged: false }] });
+    }
+    sent = body;
+    return Response.json({
+      output_text: JSON.stringify({
+        name: "Clara",
+        businessDescription: "Atendimento de manutenção residencial.",
+        tone: "Acolhedor e objetivo",
+        instructions: "Se faltar informação, encaminhe para uma pessoa.",
+        qualificationQuestions: ["Qual serviço você precisa?"],
+        ...(invalid ? { status: "active" } : {}),
+      }),
+      usage: { input_tokens: 40, output_tokens: 10 },
+    });
+  };
+  try {
+    const result = await generateAgentDraft(env, {
+      companyName: "Oficina Sol",
+      offeringType: "services",
+      briefing: "Atendimento de manutenção residencial.",
+    }, "owner@example.test");
+    assert.deepEqual(result.draft, {
+      name: "Clara",
+      businessDescription: "Atendimento de manutenção residencial.",
+      tone: "Acolhedor e objetivo",
+      instructions: "Se faltar informação, encaminhe para uma pessoa.",
+      qualificationQuestions: ["Qual serviço você precisa?"],
+    });
+    assert.deepEqual(result.usage, { inputTokens: 40, outputTokens: 10, costMicrosUsd: 100 });
+    assert.equal(sent.store, false);
+    assert.deepEqual(sent.tools, []);
+    assert.equal(sent.max_output_tokens, 500);
+    assert.equal(sent.text.verbosity, "low");
+    assert.equal(sent.text.format.strict, true);
+    assert.deepEqual(Object.keys(sent.text.format.schema.properties), [
+      "name",
+      "businessDescription",
+      "tone",
+      "instructions",
+      "qualificationQuestions",
+    ]);
+    assert.deepEqual(sent.text.format.schema.properties.tone.enum, [
+      "Acolhedor e objetivo",
+      "Próximo e descontraído",
+      "Profissional e direto",
+      "Calmo e didático",
+    ]);
+    assert.match(sent.safety_identifier, /^[a-f0-9]{48}$/);
+    assert.notEqual(sent.safety_identifier, "owner@example.test");
+    assert.equal(JSON.stringify(sent).includes('"status"'), false);
+
+    invalid = true;
+    await assert.rejects(
+      generateAgentDraft(env, {
+        companyName: "Oficina Sol",
+        offeringType: "services",
+        briefing: "Atendimento de manutenção residencial.",
+      }),
+      /rascunho válido/,
+    );
+    assert.deepEqual(calls.map((url) => url.split("/").at(-1)), [
+      "moderations",
+      "responses",
+      "moderations",
+      "responses",
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("gera decisão estruturada, privada e limitada", { concurrency: false }, async () => {
   const originalFetch = globalThis.fetch;

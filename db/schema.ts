@@ -149,6 +149,9 @@ export const bots = sqliteTable(
     name: text("name").notNull().default("Umi"),
     companyName: text("company_name").notNull().default(""),
     businessDescription: text("business_description").notNull().default(""),
+    offeringType: text("offering_type", {
+      enum: ["services", "products", "both"],
+    }),
     tone: text("tone").notNull().default("acolhedor"),
     instructions: text("instructions").notNull().default(""),
     qualificationQuestionsJson: text("qualification_questions_json", {
@@ -175,6 +178,10 @@ export const bots = sqliteTable(
     check(
       "bots_status_check",
       sql`${table.status} in ('draft', 'active', 'paused')`
+    ),
+    check(
+      "bots_offering_type_check",
+      sql`${table.offeringType} is null or ${table.offeringType} in ('services', 'products', 'both')`
     ),
   ]
 );

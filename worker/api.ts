@@ -14,12 +14,14 @@ import {
   OpenAIError,
   deleteKnowledgeFile,
   deleteKnowledgeStore,
+  generateAgentDraft,
   listKnowledgeFiles,
   runAgentDecision,
   uploadKnowledgeFiles,
   type AgentCatalogItem,
   type AgentConfig,
   type AgentMessage,
+  type OfferingType,
 } from "./openai";
 import { notifyWorkspace } from "./realtime";
 
@@ -34,6 +36,7 @@ const MAX_PRODUCT_MULTIPART_BYTES = 6 * 1024 * 1024;
 const MAX_PRODUCT_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_PRODUCTS = 100;
 const META_SEND_TIMEOUT_MS = 15_000;
+const AGENT_DRAFT_RESERVATION_MS = 5 * 60_000;
 const ALLOWED_UPLOAD_EXTENSIONS = new Set(["docx", "md", "pdf", "txt"]);
 
 const PLAN_LIMITS = {
@@ -65,6 +68,7 @@ type BotRow = {
   name: string;
   company_name: string;
   business_description: string;
+  offering_type: OfferingType | null;
   tone: string;
   instructions: string;
   qualification_questions_json: string;
@@ -170,6 +174,7 @@ function publicAgent(bot: BotRow) {
     name: bot.name,
     companyName: bot.company_name,
     businessDescription: bot.business_description,
+    offeringType: bot.offering_type,
     tone: bot.tone,
     instructions: bot.instructions,
     qualificationQuestions: parseQuestions(bot.qualification_questions_json),
@@ -191,6 +196,11 @@ function agentConfig(bot: BotRow): AgentConfig {
     instructions: bot.instructions,
     qualificationQuestions: parseQuestions(bot.qualification_questions_json),
   };
+}
+
+function offeringType(value: unknown): OfferingType {
+  if (value === "services" || value === "products" || value === "both") return value;
+  throw new ApiError(400, "INVALID_AGENT", "Escolha uma opção válida para o que a empresa oferece.");
 }
 
 function publicWorkspace(workspace: WorkspaceRow) {
@@ -400,6 +410,7 @@ function routePath(url: URL): string {
 function isPrivateRoute(path: string): boolean {
   return path === "/api/me"
     || path === "/api/agent"
+    || path === "/api/agent/generate"
     || path === "/api/agent/knowledge"
     || path === "/api/agent/test"
     || path === "/api/catalog"
@@ -540,11 +551,11 @@ async function patchAgent(
     "name",
     "companyName",
     "businessDescription",
+    "offeringType",
     "tone",
     "instructions",
     "qualificationQuestions",
     "privacyUrl",
-    "status",
   ]);
   const keys = Object.keys(body);
   if (!keys.length || keys.some((key) => !allowed.has(key))) {
@@ -561,11 +572,6 @@ async function patchAgent(
           boundedText(question, "Pergunta de qualificação", 240),
         );
       })();
-  const status = body.status === undefined ? context.bot.status : body.status;
-  if (status !== "draft" && status !== "active" && status !== "paused") {
-    throw new ApiError(400, "INVALID_AGENT", "Status do agente inválido.");
-  }
-
   const values = {
     name: body.name === undefined ? context.bot.name : boundedText(body.name, "Nome do agente", 80),
     companyName: body.companyName === undefined
@@ -574,6 +580,9 @@ async function patchAgent(
     businessDescription: body.businessDescription === undefined
       ? context.bot.business_description
       : boundedText(body.businessDescription, "Descrição do negócio", 2_000, { empty: true }),
+    offeringType: body.offeringType === undefined
+      ? context.bot.offering_type
+      : offeringType(body.offeringType),
     tone: body.tone === undefined ? context.bot.tone : boundedText(body.tone, "Tom", 80),
     instructions: body.instructions === undefined
       ? context.bot.instructions
@@ -581,30 +590,162 @@ async function patchAgent(
     privacyUrl: body.privacyUrl === undefined ? context.bot.privacy_url : optionalPrivacyUrl(body.privacyUrl),
   };
   await db.prepare(
-    `UPDATE bots SET name = ?1, company_name = ?2, business_description = ?3, tone = ?4,
-      instructions = ?5, qualification_questions_json = ?6, privacy_url = ?7, status = ?8,
-      updated_at = unixepoch() * 1000 WHERE id = ?9 AND workspace_id = ?10`,
+    `UPDATE bots SET name = ?1, company_name = ?2, business_description = ?3, offering_type = ?4,
+      tone = ?5, instructions = ?6, qualification_questions_json = ?7, privacy_url = ?8,
+      updated_at = max(unixepoch() * 1000, updated_at + 1) WHERE id = ?9 AND workspace_id = ?10`,
   ).bind(
     values.name,
     values.companyName,
     values.businessDescription,
+    values.offeringType,
     values.tone,
     values.instructions,
     JSON.stringify(questions),
     values.privacyUrl,
-    status,
     context.bot.id,
     context.workspace.id,
   ).run();
-  // ponytail: latch onboarding on first identity save; one-way, never cleared by edits.
-  await db.prepare(
-    "UPDATE bots SET onboarded_at = unixepoch() * 1000 WHERE id = ?1 AND workspace_id = ?2 AND onboarded_at IS NULL AND company_name != '' AND business_description != ''",
-  ).bind(context.bot.id, context.workspace.id).run();
   const bot = await db.prepare(
     "SELECT * FROM bots WHERE id = ?1 AND workspace_id = ?2",
   ).bind(context.bot.id, context.workspace.id).first<BotRow>();
   if (!bot) throw new ApiError(404, "AGENT_NOT_FOUND", "Agente não encontrado.");
   return json({ agent: publicAgent(bot) });
+}
+
+async function generateAgent(
+  request: Request,
+  db: Database,
+  env: Env,
+  umiSession: UmiSession,
+  context: WorkspaceContext,
+): Promise<Response> {
+  assertWritable(context);
+  if (context.bot.onboarded_at) {
+    throw new ApiError(409, "AGENT_ALREADY_TESTED", "Seu agente já foi testado. Faça os próximos ajustes na tela de configuração.");
+  }
+  const body = await bodyRecord(request);
+  const keys = Object.keys(body);
+  if (
+    keys.length !== 3
+    || keys.some((key) => !["companyName", "offeringType", "briefing"].includes(key))
+  ) {
+    throw new ApiError(400, "INVALID_AGENT", "Revise os dados enviados para criar a primeira versão.");
+  }
+  const companyName = boundedText(body.companyName, "Nome da empresa", 120);
+  const type = offeringType(body.offeringType);
+  const briefing = boundedText(body.briefing, "Descrição do negócio", 6_000);
+  const rateLimit = await env.AGENT_RATE_LIMITER.limit({
+    key: `agent-generate:${context.workspace.id}`,
+  });
+  if (!rateLimit.success) {
+    throw new ApiError(429, "RATE_LIMITED", "Aguarde um pouco antes de gerar outro rascunho.");
+  }
+  const reservationId = crypto.randomUUID();
+  const reservation = await db.prepare(
+    `INSERT INTO audit_events (id, workspace_id, actor_user_id, kind, metadata)
+     SELECT ?1, ?2, ?3, 'agent.generate.reserved', ?4
+     WHERE EXISTS (
+       SELECT 1 FROM bots WHERE id = ?5 AND workspace_id = ?2 AND onboarded_at IS NULL
+       ) AND (
+        SELECT count(*) FROM audit_events
+        WHERE workspace_id = ?2
+          AND (kind = 'agent.generate.completed'
+            OR (kind = 'agent.generate.reserved' AND created_at >= ?6))
+       ) < 3`,
+  ).bind(
+    reservationId,
+    context.workspace.id,
+    umiSession.userId,
+    JSON.stringify({ status: "reserved" }),
+    context.bot.id,
+    Date.now() - AGENT_DRAFT_RESERVATION_MS,
+  ).run();
+  if (reservation.meta.changes !== 1) {
+    const current = await db.prepare(
+      "SELECT onboarded_at FROM bots WHERE id = ?1 AND workspace_id = ?2",
+    ).bind(context.bot.id, context.workspace.id).first<{ onboarded_at: number | null }>();
+    if (!current) throw new ApiError(404, "AGENT_NOT_FOUND", "Agente não encontrado.");
+    if (current.onboarded_at) {
+      throw new ApiError(409, "AGENT_ALREADY_TESTED", "Seu agente já foi testado. Faça os próximos ajustes na tela de configuração.");
+    }
+    throw new ApiError(
+      429,
+      "AGENT_GENERATION_LIMIT",
+      "Você já criou três versões. Faça um teste do agente para continuar.",
+    );
+  }
+
+  try {
+    const generated = await generateAgentDraft(
+      env,
+      { companyName, offeringType: type, briefing },
+      `agent-draft:${context.workspace.id}:${umiSession.userId}`,
+    );
+    const month = currentMonth();
+    const results = await db.batch([
+      db.prepare(
+        "INSERT OR IGNORE INTO usage_monthly (workspace_id, month) VALUES (?1, ?2)",
+      ).bind(context.workspace.id, month),
+      db.prepare(
+        `UPDATE bots SET name = ?1, company_name = ?2, business_description = ?3,
+         offering_type = ?4, tone = ?5, instructions = ?6,
+         qualification_questions_json = ?7, status = 'draft',
+         updated_at = max(unixepoch() * 1000, updated_at + 1)
+         WHERE id = ?8 AND workspace_id = ?9 AND onboarded_at IS NULL`,
+      ).bind(
+        generated.draft.name,
+        companyName,
+        generated.draft.businessDescription,
+        type,
+        generated.draft.tone,
+        generated.draft.instructions,
+        JSON.stringify(generated.draft.qualificationQuestions),
+        context.bot.id,
+        context.workspace.id,
+      ),
+      db.prepare(
+        `UPDATE usage_monthly SET input_tokens = input_tokens + ?1,
+         output_tokens = output_tokens + ?2, cost_micros_usd = cost_micros_usd + ?3,
+         updated_at = unixepoch() * 1000 WHERE workspace_id = ?4 AND month = ?5
+         AND EXISTS (
+           SELECT 1 FROM bots WHERE id = ?6 AND workspace_id = ?4 AND onboarded_at IS NULL
+         )`,
+      ).bind(
+        generated.usage.inputTokens,
+        generated.usage.outputTokens,
+        generated.usage.costMicrosUsd,
+        context.workspace.id,
+        month,
+        context.bot.id,
+      ),
+      db.prepare(
+        `UPDATE audit_events SET kind = 'agent.generate.completed', metadata = ?1
+         WHERE id = ?2 AND workspace_id = ?3 AND kind = 'agent.generate.reserved'
+         AND EXISTS (
+           SELECT 1 FROM bots WHERE id = ?4 AND workspace_id = ?3 AND onboarded_at IS NULL
+         )`,
+      ).bind(
+        JSON.stringify({ status: "completed" }),
+        reservationId,
+        context.workspace.id,
+        context.bot.id,
+      ),
+    ]);
+    if (results[1]?.meta.changes !== 1 || results[3]?.meta.changes !== 1) {
+      throw new ApiError(409, "AGENT_ALREADY_TESTED", "Seu agente já foi testado. Faça os próximos ajustes na tela de configuração.");
+    }
+    const bot = await db.prepare(
+      "SELECT * FROM bots WHERE id = ?1 AND workspace_id = ?2",
+    ).bind(context.bot.id, context.workspace.id).first<BotRow>();
+    if (!bot) throw new ApiError(404, "AGENT_NOT_FOUND", "Agente não encontrado.");
+    return json({ agent: publicAgent(bot) });
+  } catch (error) {
+    await db.prepare(
+      `DELETE FROM audit_events
+       WHERE id = ?1 AND workspace_id = ?2 AND kind = 'agent.generate.reserved'`,
+    ).bind(reservationId, context.workspace.id).run();
+    throw error;
+  }
 }
 
 async function knowledgeRows(db: Database, workspaceId: string, botId: string): Promise<KnowledgeRow[]> {
@@ -805,7 +946,8 @@ async function uploadKnowledge(
   ));
   if (!context.bot.vector_store_id) {
     updates.push(db.prepare(
-      `UPDATE bots SET vector_store_id = ?1, updated_at = unixepoch() * 1000
+      `UPDATE bots SET vector_store_id = ?1,
+       updated_at = max(unixepoch() * 1000, updated_at + 1)
        WHERE id = ?2 AND workspace_id = ?3 AND vector_store_id IS NULL`,
     ).bind(uploaded.vectorStoreId, context.bot.id, context.workspace.id));
   }
@@ -1314,6 +1456,40 @@ function messagesFromBody(body: Record<string, unknown>): AgentMessage[] {
   });
 }
 
+async function assertOnboardingTestReady(db: Database, context: WorkspaceContext): Promise<void> {
+  const bot = context.bot;
+  if (
+    !bot.name.trim() || !bot.company_name.trim() || !bot.business_description.trim()
+    || !bot.offering_type
+  ) {
+    throw new ApiError(
+      409,
+      "AGENT_NOT_READY",
+      "Preencha os dados do negócio e escolha o que a empresa oferece antes de testar.",
+    );
+  }
+  const content = await db.prepare(
+    `SELECT
+       (SELECT count(*) FROM knowledge_files
+        WHERE workspace_id = ?1 AND bot_id = ?2 AND status = 'ready') AS ready_files,
+       (SELECT count(*) FROM products WHERE workspace_id = ?1) AS products`,
+  ).bind(context.workspace.id, bot.id).first<{ ready_files: number; products: number }>();
+  const readyFiles = content?.ready_files ?? 0;
+  const products = content?.products ?? 0;
+  const ready = bot.offering_type === "services"
+    ? readyFiles > 0
+    : bot.offering_type === "products"
+      ? products > 0
+      : readyFiles > 0 && products > 0;
+  if (ready) return;
+  const message = bot.offering_type === "services"
+    ? "Adicione ao menos um material e aguarde até ele ficar pronto antes de testar."
+    : bot.offering_type === "products"
+      ? "Adicione ao menos um produto antes de testar."
+      : "Adicione ao menos um material pronto e um produto antes de testar.";
+  throw new ApiError(409, "AGENT_NOT_READY", message);
+}
+
 async function reserveTestReply(
   db: Database,
   workspace: WorkspaceRow,
@@ -1370,6 +1546,7 @@ async function testAgent(
     throw new ApiError(400, "INVALID_HISTORY", "A solicitação de teste contém campos inválidos.");
   }
   const messages = messagesFromBody(body);
+  if (!context.bot.onboarded_at) await assertOnboardingTestReady(db, context);
   const rateLimit = await env.AGENT_RATE_LIMITER.limit({ key: context.workspace.id });
   if (!rateLimit.success) {
     throw new ApiError(429, "RATE_LIMITED", "Aguarde um pouco antes de testar novamente.");
@@ -1392,21 +1569,6 @@ async function testAgent(
     await undoTestReservation(db, context.workspace.id, month);
     throw error;
   }
-  await db.prepare(
-    `UPDATE usage_monthly SET input_tokens = input_tokens + ?1, output_tokens = output_tokens + ?2,
-     file_search_calls = file_search_calls + ?3, cost_micros_usd = cost_micros_usd + ?4,
-     updated_at = unixepoch() * 1000 WHERE workspace_id = ?5 AND month = ?6`,
-  ).bind(
-    result.usage.inputTokens,
-    result.usage.outputTokens,
-    result.usage.fileSearchCalls,
-    result.usage.costMicrosUsd,
-    context.workspace.id,
-    month,
-  ).run();
-  await recordAudit(db, context.workspace.id, umiSession.userId, "agent.test.completed", {
-    action: result.decision.action,
-  });
   if (result.decision.action === "reply" && result.decision.productIds.length) {
     const latestCatalog = await catalogRows(db, context.workspace.id);
     const byId = new Map(latestCatalog.map((product) => [product.id, product]));
@@ -1427,7 +1589,66 @@ async function testAgent(
       result.decision.reasonCode = "catalog_selection_stale";
     }
   }
-  return json(result);
+  await db.prepare(
+    `UPDATE usage_monthly SET input_tokens = input_tokens + ?1, output_tokens = output_tokens + ?2,
+     file_search_calls = file_search_calls + ?3, cost_micros_usd = cost_micros_usd + ?4,
+     updated_at = unixepoch() * 1000 WHERE workspace_id = ?5 AND month = ?6`,
+  ).bind(
+    result.usage.inputTokens,
+    result.usage.outputTokens,
+    result.usage.fileSearchCalls,
+    result.usage.costMicrosUsd,
+    context.workspace.id,
+    month,
+  ).run();
+
+  let onboardingCompleted = Boolean(context.bot.onboarded_at);
+  const validFirstTest = result.decision.reasonCode !== "safety_review"
+    && result.decision.reasonCode !== "catalog_selection_stale";
+  if (!onboardingCompleted && validFirstTest) {
+    const completedAt = Date.now();
+    const latched = await db.prepare(
+      `UPDATE bots SET onboarded_at = ?1, updated_at = max(?1, updated_at + 1)
+       WHERE id = ?2 AND workspace_id = ?3 AND onboarded_at IS NULL AND updated_at = ?4
+         AND trim(name) <> '' AND trim(company_name) <> '' AND trim(business_description) <> ''
+         AND offering_type IN ('services', 'products', 'both')
+         AND (
+           (offering_type = 'services' AND EXISTS (
+             SELECT 1 FROM knowledge_files k
+             WHERE k.workspace_id = bots.workspace_id AND k.bot_id = bots.id AND k.status = 'ready'
+           ))
+           OR (offering_type = 'products' AND EXISTS (
+             SELECT 1 FROM products p WHERE p.workspace_id = bots.workspace_id
+           ))
+           OR (offering_type = 'both' AND EXISTS (
+             SELECT 1 FROM knowledge_files k
+             WHERE k.workspace_id = bots.workspace_id AND k.bot_id = bots.id AND k.status = 'ready'
+           ) AND EXISTS (
+             SELECT 1 FROM products p WHERE p.workspace_id = bots.workspace_id
+           ))
+         )`,
+    ).bind(completedAt, context.bot.id, context.workspace.id, context.bot.updated_at).run();
+    if (latched.meta.changes !== 1) {
+      throw new ApiError(
+        409,
+        "AGENT_CHANGED_DURING_TEST",
+        "A configuração mudou durante o teste. Faça uma nova pergunta para confirmar a versão atual.",
+      );
+    }
+    onboardingCompleted = true;
+    await recordAudit(db, context.workspace.id, umiSession.userId, "agent.test.completed", {
+      action: result.decision.action,
+    });
+  } else {
+    await recordAudit(
+      db,
+      context.workspace.id,
+      umiSession.userId,
+      onboardingCompleted ? "agent.test.completed" : "agent.test.rejected",
+      { action: result.decision.action, reason: result.decision.reasonCode },
+    );
+  }
+  return json({ ...result, onboardingCompleted });
 }
 
 function conversationId(path: string, suffix: string): string | null {
@@ -2021,6 +2242,9 @@ function openAIResponse(error: OpenAIError): Response {
   if (error.code === "AI_NOT_CONFIGURED") {
     return fail(503, error.code, "O agente ainda não está configurado neste ambiente.");
   }
+  if (error.code.startsWith("AGENT_DRAFT_")) {
+    return fail(502, error.code, "Não foi possível gerar o rascunho agora. Tente novamente.");
+  }
   return fail(502, error.code, "O serviço de IA não concluiu a solicitação.");
 }
 
@@ -2049,6 +2273,11 @@ export async function handlePrivateApi(request: Request, env: Env): Promise<Resp
       if (request.method === "GET") return json({ agent: publicAgent(context.bot) });
       if (request.method === "PATCH") return await patchAgent(request, db, context);
       return methodNotAllowed("GET", "PATCH");
+    }
+    if (path === "/api/agent/generate") {
+      return request.method === "POST"
+        ? await generateAgent(request, db, env, umiSession, context)
+        : methodNotAllowed("POST");
     }
     if (path === "/api/agent/knowledge") {
       if (request.method === "GET") return await getKnowledge(db, env, context);

@@ -71,7 +71,7 @@ test("renderiza a landing comercial e os headers de segurança", async () => {
   assert.match(html, /<title>Chatbot para WhatsApp em poucos cliques \| Umi<\/title>/i);
   assert.match(html, /Seu chatbot no WhatsApp/);
   assert.match(html, /Criar meu chatbot/);
-  assert.match(html, /Teste por até 14 dias ou 100 respostas de IA/);
+  assert.match(html, /Depois de conectar: até 14 dias ou 100 respostas automáticas/);
   assert.match(html, /Do zero à primeira resposta/);
   assert.match(html, /Pergunta repetida não precisa virar trabalho repetido/);
   assert.match(html, /R\$<\/small><strong>394,68<\/strong>/);
@@ -153,12 +153,14 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
     readFile(new URL("package.json", root), "utf8"),
   ]);
 
-  for (const step of ["Negócio", "Conhecimento", "Comportamento", "Teste", "WhatsApp"])
+  for (const step of ["Seu negócio", "O que a Umi sabe", "Experimente"])
     assert.match(experience, new RegExp(step));
-  for (const endpoint of ["/api/me", "/api/agent/test", "/api/agent/knowledge", "/api/conversations"])
+  for (const endpoint of ["/api/me", "/api/agent/generate", "/api/agent/test", "/api/agent/knowledge", "/api/conversations"])
     assert.match(experience, new RegExp(endpoint));
   assert.doesNotMatch(landing, /UmiExperience|\/api\/me|dashboard-skeleton/);
   assert.doesNotMatch(experience, /\/api\/agent\/chat|knowledgeToken|localStorage/);
+  assert.doesNotMatch(experience, /gpt-|reasoning none|Catálogo multimodal|OpenAI está indexando/i);
+  assert.match(experience, /onboardingCompleted/);
   assert.match(auth, /__Host-umi_session/);
   assert.match(auth, /httpOnly:\s*true/);
   assert.match(auth, /secure:\s*true/);

@@ -67,6 +67,11 @@ test("container is singleton basic and auth stays behind the outbound binding", 
   assert.doesNotMatch(container, /session\.status === "connected"[\s\S]{0,120}silentSeconds\s*>\s*600/);
   assert.match(bridge, /const sessions = new Map\(\)/);
   assert.match(bridge, /status: "logged_out"/);
+  assert.match(transport, /destroyBaileysSession\(env: Env, connectionId: string, notify = true\)/);
+  assert.match(transport, /"x-umi-suppress-event": "1"/);
+  assert.match(bridge, /if \(notify && !entry\.stopNotified\)/);
+  assert.match(bridge, /void postSessionEvent/);
+  assert.match(bridge, /entry\.stopPromise = null;[\s\S]*entry\.stopping = false;/);
   assert.doesNotMatch(bridge, /useMultiFileAuthState/);
 });
 

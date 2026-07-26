@@ -8,6 +8,7 @@ import { Skeleton } from "./skeleton";
 type View = "landing" | "dashboard" | "wizard" | "inbox" | "settings" | "admin";
 type Role = "assistant" | "user";
 type AgentStatus = "draft" | "active" | "paused";
+type OfferingType = "services" | "products" | "both";
 type LiveState = "syncing" | "live" | "reconnecting" | "offline";
 type LiveResource = "account" | "connection" | "conversations" | "messages";
 type WhatsappState = "idle" | "connecting" | "qr" | "finalizing" | "reconnecting" | "connected" | "disconnecting" | "error";
@@ -16,7 +17,7 @@ type Message = {
   role: Role;
   text: string;
   source?: string;
-  tool?: string;
+  handoff?: boolean;
 };
 
 type SourceStatus = "local" | "indexing" | "ready" | "error";
@@ -34,6 +35,7 @@ type AgentDraft = {
   name: string;
   company: string;
   objective: string;
+  offeringType: OfferingType | "";
   tone: string;
   instructions: string;
   privacyUrl: string;
@@ -155,7 +157,18 @@ declare global {
 
 let metaSdkPromise: Promise<MetaSdk> | null = null;
 
-const steps = ["Negócio", "Conhecimento", "Comportamento", "Teste", "WhatsApp"];
+const onboardingSteps = ["Seu negócio", "O que a Umi sabe", "Experimente"];
+const toneOptions = [
+  "Acolhedor e objetivo",
+  "Próximo e descontraído",
+  "Profissional e direto",
+  "Calmo e didático",
+] as const;
+const offeringOptions: Array<{ value: OfferingType; title: string; description: string }> = [
+  { value: "services", title: "Serviços", description: "Atendimentos, aulas, manutenção ou consultoria." },
+  { value: "products", title: "Produtos", description: "Itens com foto, preço e opções." },
+  { value: "both", title: "Os dois", description: "Sua empresa vende produtos e também presta serviços." },
+];
 
 const emptyProductForm: ProductForm = {
   name: "",
@@ -167,14 +180,6 @@ const emptyProductForm: ProductForm = {
 };
 
 const brl = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
-
-const toolOptions = [
-  {
-    id: "transferir_humano",
-    name: "Chamar uma pessoa",
-    description: "Pausa a IA e entrega a conversa para o proprietário da conta.",
-  },
-];
 
 const planNames: Record<string, string> = {
   trial: "Teste grátis",
@@ -355,21 +360,33 @@ function formatWhatsappPhone(value: string) {
 
 function whatsappStatusCopy(state: WhatsappState, error: string, mode: "qr" | "code", qr: string | null, code: string | null, phone: string) {
   if (state === "connected") return { title: "WhatsApp conectado", detail: phone ? `${formatWhatsappPhone(phone)} está pronto para receber mensagens.` : "Seu número está pronto para receber mensagens.", label: "Conectado" };
-  if (state === "finalizing") return { title: "Finalizando a conexão", detail: "Confirmação recebida. O WhatsApp pode reiniciar uma vez enquanto sincronizamos seu número.", label: "Finalizando" };
+  if (state === "finalizing") return { title: "Finalizando a conexão", detail: "Confirmação recebida. Estamos conferindo se ficou tudo certo.", label: "Finalizando" };
   if (state === "reconnecting") return { title: "Verificando a conexão", detail: "Não conseguimos confirmar o status agora. Continuaremos tentando automaticamente.", label: "Tentando novamente" };
   if (state === "disconnecting") return { title: "Desconectando o WhatsApp", detail: "Estamos pausando as respostas automáticas deste número.", label: "Desconectando" };
   if (error) return { title: "A conexão precisa de atenção", detail: "Revise a mensagem abaixo e tente novamente.", label: "Atenção" };
   if (mode === "code" && code) return { title: "Digite o código no WhatsApp", detail: "Use o código abaixo em Aparelhos conectados para confirmar este número.", label: "Aguardando" };
   if (mode === "qr" && qr) return { title: "Confirme no seu WhatsApp", detail: "Leia o QR Code abaixo em Aparelhos conectados.", label: "Aguardando" };
   if (mode === "code" && state === "qr") return { title: "Informe seu número abaixo", detail: "Vamos gerar um código para você digitar no WhatsApp.", label: "Aguardando número" };
-  if (state === "connecting") return { title: "Preparando a conexão", detail: "Estamos abrindo uma sessão segura. Isso costuma levar alguns segundos.", label: "Preparando" };
+  if (state === "connecting") return { title: "Preparando a conexão", detail: "Estamos deixando tudo pronto. Isso costuma levar alguns segundos.", label: "Preparando" };
   return { title: "Conecte seu número de atendimento", detail: "A conexão é guiada e leva cerca de um minuto.", label: "Não conectado" };
+}
+
+function offeringLabel(type: AgentDraft["offeringType"]): string {
+  return type === "services" ? "serviços" : type === "products" ? "produtos" : type === "both" ? "produtos e serviços" : "seu negócio";
+}
+
+function previewReply(tone: string, question: string): string {
+  const next = question.trim() || "O que você gostaria de saber?";
+  if (tone === "Próximo e descontraído") return `Oi! Te ajudo com isso. ${next}`;
+  if (tone === "Profissional e direto") return `Olá. Posso ajudar. ${next}`;
+  if (tone === "Calmo e didático") return `Claro. Vamos por partes. ${next}`;
+  return `Claro! Que bom falar com você. ${next}`;
 }
 
 type ConversationStatusTone = "teal" | "amber" | "gray" | "red";
 
 function conversationStatus(mode: Conversation["mode"], optedOutAt?: number | null): { label: string; tone: ConversationStatusTone } {
-  if (optedOutAt) return { label: "Opt-out", tone: "red" };
+  if (optedOutAt) return { label: "Parou mensagens", tone: "red" };
   if (mode === "human") return { label: "Com você", tone: "amber" };
   if (mode === "closed") return { label: "Encerrada", tone: "gray" };
   return { label: "Com a Umi", tone: "teal" };
@@ -402,10 +419,10 @@ const handoffReasons: Record<string, string> = {
 };
 
 const qualificationStages: Record<string, string> = {
-  new: "Novo contato",
-  collecting: "Coletando informações",
-  qualified: "Qualificado",
-  handoff: "Pronto para atendimento",
+  new: "Primeiro contato",
+  collecting: "Fazendo perguntas",
+  qualified: "Pronto para você",
+  handoff: "Com atendimento",
 };
 
 function handoffLabel(reason?: string | null): string {
@@ -457,20 +474,25 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
     name: "",
     company: "",
     objective: "",
+    offeringType: "",
     tone: "Acolhedor e objetivo",
     instructions:
       "Responda somente com informações confirmadas. Faça uma pergunta por vez e chame uma pessoa quando faltar contexto, houver urgência ou o cliente pedir.",
     privacyUrl: "",
   });
-  const [qualificationQuestions, setQualificationQuestions] = useState([
-    "Qual serviço você procura?",
-    "Em qual bairro ou cidade será o atendimento?",
-    "Quando você precisa do serviço?",
-  ]);
+  const [briefing, setBriefing] = useState("");
+  const [generatingDraft, setGeneratingDraft] = useState(false);
+  const [generationError, setGenerationError] = useState("");
+  const [manualSetup, setManualSetup] = useState(false);
+  const [draftSaved, setDraftSaved] = useState(false);
+  const draftReviewRef = useRef<HTMLDivElement>(null);
+  const [qualificationQuestions, setQualificationQuestions] = useState(["", "", ""]);
   const [sources, setSources] = useState<KnowledgeSource[]>([]);
   const [sourceText, setSourceText] = useState("");
   const [knowledgeError, setKnowledgeError] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [checkingKnowledge, setCheckingKnowledge] = useState(false);
+  const knowledgePollRef = useRef(0);
   const [products, setProducts] = useState<CatalogProduct[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(initialView !== "landing");
   const [catalogError, setCatalogError] = useState("");
@@ -482,7 +504,6 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   const productPhotoRef = useRef<HTMLInputElement>(null);
   const catalogFormRef = useRef<HTMLFormElement>(null);
   const productCreateKeyRef = useRef("");
-  const enabledTools = ["transferir_humano"];
   const [messages, setMessages] = useState<Message[]>([]);
   const [testInput, setTestInput] = useState("");
   const [typing, setTyping] = useState(false);
@@ -542,6 +563,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   const [aiUsage, setAiUsage] = useState<{ used: number; limit: number | null } | null>(null);
   const [isSuper, setIsSuper] = useState(false);
   const [accountLoaded, setAccountLoaded] = useState(false);
+  const [onboardingCompleted, setOnboardingCompleted] = useState(false);
   const [adminOverview, setAdminOverview] = useState<AdminOverview | null>(null);
   const [adminLoading, setAdminLoading] = useState(false);
   const [adminError, setAdminError] = useState("");
@@ -552,23 +574,33 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   const [cancelingBilling, setCancelingBilling] = useState(false);
   const [billingMessage, setBillingMessage] = useState("");
 
-  const progress = useMemo(() => `${((step + 1) / steps.length) * 100}%`, [step]);
-  const canContinue = step === 0
-    ? Boolean(draft.name.trim() && draft.company.trim() && draft.objective.trim())
-    : step === 1 ? Boolean(sources.length || products.length)
-    : step === 2 ? qualificationQuestions.some((question) => question.trim()) : true;
   const lastAssistant = useMemo(
     () => [...messages].reverse().find((message) => message.role === "assistant"),
     [messages],
   );
-  const identityReady = Boolean(draft.name.trim() && draft.company.trim() && draft.objective.trim());
-  const knowledgeReady = sources.length > 0 || products.length > 0;
-  const behaviorReady = qualificationQuestions.some((question) => question.trim()) && enabledTools.includes("transferir_humano");
-  const testReady = messages.some((message) => message.role === "assistant");
+  const readySources = sources.filter((source) => source.status === "ready");
+  const identityReady = Boolean(
+    draft.name.trim() && draft.company.trim() && draft.objective.trim() && draft.offeringType,
+  );
+  const knowledgeReady = draft.offeringType === "services"
+    ? readySources.length > 0
+    : draft.offeringType === "products"
+      ? products.length > 0
+      : draft.offeringType === "both"
+        ? readySources.length > 0 && products.length > 0
+        : false;
+  const behaviorReady = Boolean(draft.tone.trim() && draft.instructions.trim());
+  const testReady = onboardingCompleted;
   const whatsappReady = whatsappState === "connected";
-  const readiness = [identityReady, knowledgeReady, behaviorReady, testReady, whatsappReady].filter(Boolean).length * 20;
-  const nextStep = !identityReady ? 0 : !knowledgeReady ? 1 : !behaviorReady ? 2 : !testReady ? 3 : 4;
-  const nextAction = ["Conte sobre seu negócio", "Adicione uma fonte ou produto", "Revise a qualificação", "Teste uma conversa", "Conecte o WhatsApp"][nextStep];
+  const activationReady = identityReady && knowledgeReady && onboardingCompleted;
+  const readiness = [identityReady, knowledgeReady, behaviorReady, testReady].filter(Boolean).length * 25;
+  const nextAction = !identityReady
+    ? "Conte sobre seu negócio"
+    : !knowledgeReady
+      ? draft.offeringType === "products" ? "Adicione seu primeiro produto" : "Ensine o essencial"
+      : !testReady ? "Faça uma pergunta real" : !whatsappReady ? "Conecte o WhatsApp" : "Ajustar agente";
+  const progress = `${((Math.min(step, 2) + 1) / onboardingSteps.length) * 100}%`;
+  const canContinue = step === 0 ? identityReady : step === 1 ? knowledgeReady : onboardingCompleted;
   const aiUsageRatio = aiUsage?.limit ? aiUsage.used / aiUsage.limit : 0;
   const aiUsageState = aiUsageRatio >= 1 ? "paused" : aiUsageRatio >= 0.8 ? "warning" : "normal";
   const liveStateLabel = liveState === "live"
@@ -595,6 +627,16 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   useEffect(() => {
     selectedConversationRef.current = selectedConversation;
   }, [selectedConversation]);
+
+  useEffect(() => () => {
+    knowledgePollRef.current += 1;
+  }, []);
+
+  useEffect(() => {
+    if (initialStep !== 4 || whatsappMethod !== "qr" || whatsappState !== "idle" || !window.matchMedia("(max-width: 620px)").matches) return;
+    const timer = window.setTimeout(() => setPairingMode("code"), 0);
+    return () => window.clearTimeout(timer);
+  }, [initialStep, whatsappMethod, whatsappState]);
 
   useEffect(() => {
     const tick = () => setClockNow(Date.now());
@@ -668,7 +710,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
         return null;
       }
       if (!meResponse.ok) throw new Error(await responseError(meResponse));
-       const me = (await meResponse.json()) as { user: { isSuper: boolean }; access: { tier: "super" | "customer"; unlimited: boolean }; agent: { name: string; companyName: string; businessDescription: string; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null; status?: AgentStatus }; whatsapp: { status?: string; display_phone?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } } };
+       const me = (await meResponse.json()) as { user: { isSuper: boolean }; access: { tier: "super" | "customer"; unlimited: boolean }; agent: { name: string; companyName: string; businessDescription: string; offeringType?: OfferingType | null; tone: string; instructions: string; qualificationQuestions: string[]; privacyUrl: string | null; status?: AgentStatus; onboarded?: boolean }; whatsapp: { status?: string; display_phone?: string } | null; workspace: { planCode?: string }; usage: { aiReplies: number; testReplies: number; usedReplies?: number; limits: { aiReplies: number | null } } };
       const [knowledgeResponse, catalogResponse] = await Promise.all([
         fetch("/api/agent/knowledge", { signal: controller.signal, credentials: "include" }),
         fetch("/api/catalog", { signal: controller.signal, credentials: "include" }),
@@ -683,8 +725,13 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
       if (!payload) return;
       const { agent } = payload.me;
       const { knowledge, catalog } = payload;
-      setDraft({ name: agent.name, company: agent.companyName, objective: agent.businessDescription, tone: agent.tone, instructions: agent.instructions, privacyUrl: agent.privacyUrl ?? "" });
-      setQualificationQuestions(agent.qualificationQuestions.length ? agent.qualificationQuestions.slice(0, 3) : ["", "", ""]);
+       const offeringType = agent.offeringType ?? "";
+       const tone = toneOptions.includes(agent.tone as (typeof toneOptions)[number])
+         ? agent.tone
+         : toneOptions[0];
+       setDraft({ name: agent.name, company: agent.companyName, objective: agent.businessDescription, offeringType, tone, instructions: agent.instructions, privacyUrl: agent.privacyUrl ?? "" });
+       setBriefing(agent.businessDescription);
+       setQualificationQuestions([...agent.qualificationQuestions, "", "", ""].slice(0, 3));
        setSources(knowledge.files.map((file) => ({ id: file.id, fileId: file.fileId, name: file.name, status: file.status === "ready" ? "ready" : file.status === "failed" ? "error" : "indexing" })));
        setProducts(catalog.products ?? []);
        if (!whatsappMutatingRef.current && whatsappFlow === whatsappFlowRef.current) {
@@ -692,6 +739,18 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
          setWhatsappDisplayPhone(payload.me.whatsapp?.display_phone ?? "");
        }
        setAgentStatus(payload.me.agent.status ?? "draft");
+       setOnboardingCompleted(Boolean(agent.onboarded));
+       if (mode === "onboarding") {
+         const identityComplete = Boolean(agent.name.trim() && agent.companyName.trim() && agent.businessDescription.trim() && offeringType);
+         setDraftSaved(identityComplete);
+         const readyFiles = knowledge.files.filter((file) => file.status === "ready").length;
+         const contentComplete = offeringType === "services"
+           ? readyFiles > 0
+           : offeringType === "products"
+             ? catalog.products.length > 0
+             : offeringType === "both" ? readyFiles > 0 && catalog.products.length > 0 : false;
+         setStep(!identityComplete ? 0 : !contentComplete ? 1 : 2);
+       } else setDraftSaved(Boolean(agent.name.trim() && agent.companyName.trim() && agent.businessDescription.trim() && offeringType));
       setCurrentPlan(payload.me.workspace.planCode ?? "trial");
       setIsSuper(payload.me.user.isSuper && payload.me.access.tier === "super" && payload.me.access.unlimited);
       setAiUsage({
@@ -710,7 +769,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
       }
     });
     return () => controller.abort();
-  }, [initialView]);
+  }, [initialView, mode]);
 
   useEffect(() => {
     if (whatsappMethod !== "qr" || ["idle", "connected", "error"].includes(whatsappState)) return;
@@ -1094,10 +1153,72 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
 
   function updateDraft(field: keyof AgentDraft, value: string) {
     setDraft((current) => ({ ...current, [field]: value }));
+    setDraftSaved(false);
   }
 
   function updateQuestion(index: number, value: string) {
     setQualificationQuestions((current) => current.map((question, questionIndex) => questionIndex === index ? value : question));
+    setDraftSaved(false);
+  }
+
+  async function generateDraft() {
+    const companyName = draft.company.trim();
+    const description = briefing.trim();
+    if (!companyName) {
+      setGenerationError("Informe o nome da empresa.");
+      return;
+    }
+    if (!draft.offeringType) {
+      setGenerationError("Escolha o que sua empresa oferece.");
+      return;
+    }
+    if (description.length < 20) {
+      setGenerationError("Conte um pouco mais sobre o que sua empresa faz e como atende.");
+      return;
+    }
+    setGeneratingDraft(true);
+    setGenerationError("");
+    setAgentError("");
+    try {
+      const response = await fetch("/api/agent/generate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ companyName, offeringType: draft.offeringType, briefing: description }),
+      });
+      if (!response.ok) throw new Error(await responseError(response));
+      const payload = (await response.json()) as {
+        agent: {
+          name: string;
+          companyName: string;
+          businessDescription: string;
+          offeringType: OfferingType;
+          tone: string;
+          instructions: string;
+          qualificationQuestions: string[];
+          onboarded?: boolean;
+        };
+      };
+      setDraft((current) => ({
+        ...current,
+        name: payload.agent.name,
+        company: payload.agent.companyName,
+        objective: payload.agent.businessDescription,
+        offeringType: payload.agent.offeringType,
+        tone: payload.agent.tone,
+        instructions: payload.agent.instructions,
+      }));
+      setQualificationQuestions([...payload.agent.qualificationQuestions, "", "", ""].slice(0, 3));
+      setOnboardingCompleted(Boolean(payload.agent.onboarded));
+      setManualSetup(false);
+      setDraftSaved(true);
+      toast.success("Sua primeira versão está pronta.");
+      window.requestAnimationFrame(() => draftReviewRef.current?.focus());
+    } catch (error) {
+      setGenerationError(error instanceof Error ? error.message : "Não foi possível criar a primeira versão agora.");
+    } finally {
+      setGeneratingDraft(false);
+    }
   }
 
   function resetProductForm() {
@@ -1585,9 +1706,9 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
     }
   }
 
-  async function saveAgent(status: AgentStatus = agentStatus) {
+  async function saveAgent(notify = true) {
     if (!identityReady) {
-      const message = "Preencha nome, negócio e objetivo antes de salvar.";
+      const message = "Complete o nome, o negócio e a apresentação antes de salvar.";
       setAgentError(message);
       throw new Error(message);
     }
@@ -1602,16 +1723,16 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
           name: draft.name,
           companyName: draft.company,
           businessDescription: draft.objective,
+          offeringType: draft.offeringType,
           tone: draft.tone,
           instructions: draft.instructions,
           qualificationQuestions: qualificationQuestions.filter((question) => question.trim()),
           privacyUrl: draft.privacyUrl,
-          status,
         }),
       });
       if (!response.ok) throw new Error(await responseError(response));
-      setAgentStatus(status);
-      toast.success(status === "active" ? "Agente ativado e salvo." : "Rascunho salvo.");
+      setDraftSaved(true);
+      if (notify) toast.success("Alterações salvas.");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Não foi possível salvar seu agente.";
       setAgentError(message);
@@ -1622,18 +1743,35 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   }
 
   async function pollKnowledge() {
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      if (attempt > 0) await new Promise((resolve) => window.setTimeout(resolve, 900));
-      const response = await fetch("/api/agent/knowledge", { credentials: "include" });
-      if (!response.ok) return;
-      const payload = (await response.json()) as { files: ApiKnowledgeFile[] };
-      const files = new Map(payload.files.flatMap((file) => [[file.id, file], [file.fileId, file]]));
-      setSources((current) => current.map((source) => {
-        const file = files.get(source.id) ?? (source.fileId ? files.get(source.fileId) : undefined);
-        if (!file) return source;
-        return { ...source, id: file.id, fileId: file.fileId, status: file.status === "ready" ? "ready" : file.status === "failed" ? "error" : "indexing" };
-      }));
-      if (payload.files.every((file) => file.status === "ready" || file.status === "failed")) return;
+    const poll = knowledgePollRef.current + 1;
+    knowledgePollRef.current = poll;
+    setCheckingKnowledge(true);
+    setKnowledgeError("");
+    try {
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        if (attempt > 0) await new Promise((resolve) => window.setTimeout(resolve, Math.min(900 + attempt * 120, 2_500)));
+        if (poll !== knowledgePollRef.current) return;
+        try {
+           const response = await fetch("/api/agent/knowledge", { credentials: "include" });
+           if (poll !== knowledgePollRef.current) return;
+           if (!response.ok) continue;
+           const payload = (await response.json()) as { files: ApiKnowledgeFile[] };
+           if (poll !== knowledgePollRef.current) return;
+           if (!payload.files.length) return;
+          const files = new Map(payload.files.flatMap((file) => [[file.id, file], [file.fileId, file]]));
+          setSources((current) => current.map((source) => {
+            const file = files.get(source.id) ?? (source.fileId ? files.get(source.fileId) : undefined);
+            if (!file) return source;
+            return { ...source, id: file.id, fileId: file.fileId, status: file.status === "ready" ? "ready" : file.status === "failed" ? "error" : "indexing" };
+          }));
+          if (payload.files.length && payload.files.every((file) => file.status === "ready" || file.status === "failed")) return;
+        } catch {
+          // A próxima tentativa recupera falhas transitórias sem perder o progresso visível.
+        }
+      }
+      if (poll === knowledgePollRef.current) setKnowledgeError("Este material ainda está sendo preparado. Atualize o estado em alguns instantes.");
+    } finally {
+      if (poll === knowledgePollRef.current) setCheckingKnowledge(false);
     }
   }
 
@@ -1675,7 +1813,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
       }));
       void pollKnowledge();
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Não foi possível indexar os documentos.";
+      const message = error instanceof Error ? error.message : "Não foi possível preparar os materiais.";
       setKnowledgeError(message);
       setSources((current) => current.map((source) =>
         selected.some((item) => item.id === source.id) ? { ...source, status: "error" } : source,
@@ -1736,7 +1874,10 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
         return;
       }
     }
+    knowledgePollRef.current += 1;
+    setCheckingKnowledge(false);
     setSources((current) => current.filter((item) => item.id !== source.id));
+    void pollKnowledge();
   }
 
   async function ensureKnowledge() {
@@ -1758,7 +1899,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
     setChatError("");
 
     try {
-      await saveAgent();
+      await saveAgent(false);
       await ensureKnowledge();
       const response = await fetch("/api/agent/test", {
         method: "POST",
@@ -1772,13 +1913,18 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
       const payload = (await response.json()) as {
         decision: { action: "reply" | "handoff" | "ignore"; replyText: string | null; reasonCode: string };
         sources: string[];
+        onboardingCompleted?: boolean;
       };
       setMessages((current) => [...current, {
         role: "assistant",
         text: payload.decision.replyText ?? (payload.decision.action === "handoff" ? "Esta conversa seria transferida para uma pessoa." : "Esta mensagem seria ignorada conforme as regras do agente."),
         source: payload.sources.join(" · ") || undefined,
-        tool: payload.decision.action === "handoff" ? "transferir_humano" : undefined,
+        handoff: payload.decision.action === "handoff",
       }]);
+      if (payload.onboardingCompleted) {
+        if (!onboardingCompleted) toast.success("Seu agente passou pelo primeiro teste.");
+        setOnboardingCompleted(true);
+      }
     } catch (error) {
       setChatError(error instanceof Error ? error.message : "Não foi possível conversar com o agente.");
     } finally {
@@ -1786,32 +1932,11 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
     }
   }
 
-  async function continueWizard() {
+  async function continueOnboarding() {
     try {
-      if (step === 0 || step === 2) await saveAgent();
-      setStep((current) => current + 1);
-    } catch {
-      // saveAgent renders the actionable message.
-    }
-  }
-
-  async function saveAndExit() {
-    if (!identityReady) {
-      exitWizard();
-      return;
-    }
-    try {
-      await saveAgent();
-      exitWizard();
-    } catch {
-      // saveAgent renders the actionable message.
-    }
-  }
-
-  async function finishAgent() {
-    try {
-      await saveAgent(whatsappReady ? "active" : "draft");
-      exitWizard();
+      if (step === 0) await saveAgent(false);
+      setStep((current) => Math.min(current + 1, onboardingSteps.length - 1));
+      window.scrollTo({ top: 0, behavior: "smooth" });
     } catch {
       // saveAgent renders the actionable message.
     }
@@ -1826,30 +1951,30 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
         <span className="sidebar-overline">painel</span>
       </div>
       <nav className="side-nav" aria-label="Navegação do produto">
-        <button className={`side-link ${view === "dashboard" ? "side-link-active" : ""}`} type="button" onClick={openDashboard}>
+        <button className={`side-link ${view === "dashboard" ? "side-link-active" : ""}`} type="button" aria-current={view === "dashboard" ? "page" : undefined} onClick={openDashboard}>
           <span aria-hidden="true">◒</span> Visão geral
         </button>
-        <button className={`side-link ${view === "inbox" ? "side-link-active" : ""}`} type="button" onClick={() => setView("inbox")}>
+        <button className={`side-link ${view === "inbox" ? "side-link-active" : ""}`} type="button" aria-current={view === "inbox" ? "page" : undefined} onClick={() => setView("inbox")}>
           <span aria-hidden="true">◌</span> Conversas {conversationCounts.human ? <b>{conversationCounts.human}</b> : null}
         </button>
-        <button className={`side-link ${view === "wizard" ? "side-link-active" : ""}`} type="button" onClick={() => window.location.assign("/app/agente")}>
+        <button className={`side-link ${view === "wizard" ? "side-link-active" : ""}`} type="button" aria-current={view === "wizard" ? "page" : undefined} onClick={() => window.location.assign("/app/agente")}>
           <span aria-hidden="true">✳</span> Meu agente
         </button>
-        <button className={`side-link ${view === "settings" ? "side-link-active" : ""}`} type="button" onClick={() => setView("settings")}>
+        <button className={`side-link ${view === "settings" ? "side-link-active" : ""}`} type="button" aria-current={view === "settings" ? "page" : undefined} onClick={() => setView("settings")}>
           <span aria-hidden="true">⊙</span> Ajustes
         </button>
         {isSuper ? <button className={`side-link ${view === "admin" ? "side-link-active" : ""}`} type="button" onClick={() => window.location.assign("/app/admin")}>
           <span aria-hidden="true">⌘</span> Admin
         </button> : null}
       </nav>
-      <div className={`sidebar-pulse sidebar-pulse-${liveStateTone}`}>
+      <div className={`sidebar-pulse sidebar-pulse-${whatsappReady && activationReady ? liveStateTone : "waiting"}`}>
         <span className="pulse-rail" aria-hidden="true"><i /></span>
         <span className="sidebar-pulse-copy">
-          <span className="eyebrow">Canal ao vivo</span>
-          <strong>{liveStateLabel}</strong>
-          <small>{whatsappState === "connected" ? "WhatsApp recebendo mensagens" : "WhatsApp aguardando conexão"}</small>
+          <span className="eyebrow">Canal WhatsApp</span>
+          <strong>{whatsappReady ? activationReady ? liveStateLabel : "Precisa de atenção" : "Não conectado"}</strong>
+          <small>{whatsappState === "connected" ? activationReady ? "WhatsApp recebendo mensagens" : "Respostas automáticas pausadas" : "WhatsApp aguardando conexão"}</small>
         </span>
-        <button className="text-button" type="button" onClick={() => { setStep(4); setView("wizard"); }}>Configurar →</button>
+        <button className="text-button" type="button" onClick={() => window.location.assign("/app/configuracoes/whatsapp")}>Configurar →</button>
       </div>
       <div className="account-chip">
         <span className="avatar">{(draft.company || "U").slice(0, 1).toUpperCase()}</span>
@@ -1861,10 +1986,10 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
 
   const bottomNav = (
     <nav className="bottom-nav" aria-label="Navegação mobile">
-      <button className={view === "dashboard" ? "active" : ""} type="button" onClick={openDashboard}><span aria-hidden="true">◒</span>Início</button>
-      <button className={view === "inbox" ? "active" : ""} type="button" onClick={() => setView("inbox")}><span aria-hidden="true">◌</span>Conversas</button>
-      <button className={view === "wizard" ? "active" : ""} type="button" onClick={() => window.location.assign("/app/agente")}><span aria-hidden="true">✳</span>Agente</button>
-      <button className={view === "settings" || view === "admin" ? "active" : ""} type="button" onClick={() => setView("settings")}><span aria-hidden="true">⊙</span>Ajustes</button>
+      <button className={view === "dashboard" ? "active" : ""} type="button" aria-current={view === "dashboard" ? "page" : undefined} onClick={openDashboard}><span aria-hidden="true">◒</span>Início</button>
+      <button className={view === "inbox" ? "active" : ""} type="button" aria-current={view === "inbox" ? "page" : undefined} onClick={() => setView("inbox")}><span aria-hidden="true">◌</span>Conversas</button>
+      <button className={view === "wizard" ? "active" : ""} type="button" aria-current={view === "wizard" ? "page" : undefined} onClick={() => window.location.assign("/app/agente")}><span aria-hidden="true">✳</span>Agente</button>
+      <button className={view === "settings" || view === "admin" ? "active" : ""} type="button" aria-current={view === "settings" || view === "admin" ? "page" : undefined} onClick={() => setView("settings")}><span aria-hidden="true">⊙</span>Ajustes</button>
     </nav>
   );
 
@@ -2110,7 +2235,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                   </div>
                   {checkoutError ? <p className="inline-error" role="alert">{checkoutError}</p> : null}
                   {billingMessage ? <p className="success-message" role="status">{billingMessage}</p> : null}
-                  <small className="settings-disclaimer">{billingPeriod === "annual" ? "Plano anual antecipado por Pix ou cartão. " : "Plano mensal por cartão. "}A confirmação ocorre somente após o webhook do Asaas.</small>
+                  <small className="settings-disclaimer">{billingPeriod === "annual" ? "Plano anual antecipado por Pix ou cartão. " : "Plano mensal por cartão. "}O plano muda somente depois que o pagamento for confirmado.</small>
                   {currentPlan !== "trial" ? <button className="text-button cancel-plan" type="button" disabled={cancelingBilling} onClick={() => void cancelBilling()}>{cancelingBilling ? "Cancelando…" : "Cancelar assinatura"}</button> : null}
                 </section>}
                 <section className="settings-card settings-data">
@@ -2146,8 +2271,11 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
             </div>
             <div className="header-actions">
               <span className="header-clock"><strong>{clockNow ? new Date(clockNow).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }) : "--:--"}</strong><small>horário local</small></span>
-              <button className="button button-primary" type="button" onClick={() => { setStep(nextStep); setView("wizard"); }}>
-                {whatsappReady ? "Ajustar agente" : nextAction} <span aria-hidden="true">→</span>
+              <button className="button button-primary" type="button" onClick={() => {
+                if (!whatsappReady && activationReady) window.location.assign("/app/configuracoes/whatsapp");
+                else { setStep(0); setView("wizard"); }
+              }}>
+                {whatsappReady ? "Ajustar agente" : activationReady ? "Conectar WhatsApp" : nextAction} <span aria-hidden="true">→</span>
               </button>
             </div>
           </header>
@@ -2155,12 +2283,12 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
           {!whatsappReady && (
             <section className="setup-banner">
               <div className="setup-banner-copy">
-                <span className="step-count">{readiness / 20} de 5 etapas concluídas</span>
-                <h2>{nextAction}.</h2>
-                <p>Seu progresso fica salvo com segurança na sua conta Umi.</p>
+                <span className="step-count">{activationReady ? "Configuração testada" : "Configuração precisa de atenção"}</span>
+                <h2>{activationReady ? "Leve seu agente para o WhatsApp." : "Complete as informações do atendimento."}</h2>
+                <p>{activationReady ? "Conecte o número quando estiver pronto. Seu período gratuito começa somente depois disso." : "Um material ou produto obrigatório foi removido. Adicione outro antes de conectar."}</p>
               </div>
-              <button className="button button-dark" type="button" onClick={() => { setStep(nextStep); setView("wizard"); }}>
-                Continuar <span aria-hidden="true">→</span>
+              <button className="button button-dark" type="button" onClick={() => activationReady ? window.location.assign("/app/configuracoes/whatsapp") : window.location.assign("/app/agente") }>
+                {activationReady ? "Conectar WhatsApp" : "Completar configuração"} <span aria-hidden="true">→</span>
               </button>
               <div className="banner-orb" aria-hidden="true">u</div>
             </section>
@@ -2172,7 +2300,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                 <div className="operator-hero-copy">
                   <span className="operator-label">agora</span>
                   <h2 id="operator-hero-title">{conversationCounts.human ? "Tem conversa esperando por você." : "Nenhuma conversa parada."}</h2>
-                   <p>{conversationCounts.human ? "Assuma o fio certo e a Umi pausa o atendimento automático até você devolver a conversa." : "O canal está respirando normalmente. A Umi responde, qualifica e coloca a conversa na fila humana quando precisa."}</p>
+                   <p>{conversationCounts.human ? "Assuma o fio certo e a Umi pausa o atendimento automático até você devolver a conversa." : "O canal está respirando normalmente. A Umi responde, faz as perguntas combinadas e chama você quando precisa."}</p>
                   <button className="button button-signal" type="button" onClick={() => setView("inbox")}>{conversationCounts.human ? "Abrir fila humana" : "Ver conversas"} <span aria-hidden="true">↗</span></button>
                 </div>
                 <div className="operator-wave" aria-label={`Canal ${liveStateLabel.toLowerCase()}`}>
@@ -2210,7 +2338,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                   <div className="operator-card-heading"><div><span className="operator-label">configuração</span><h2>{draft.name || "Seu agente"}</h2></div><button className="text-button" type="button" onClick={() => { setStep(0); setView("wizard"); }}>Editar agente →</button></div>
                   <p>{draft.objective || "Defina o objetivo do seu agente para começar."}</p>
                   <div className="operator-readiness"><span><strong>{readiness}%</strong> pronto</span><div className="readiness-track"><span style={{ width: `${readiness}%` }} /></div></div>
-                  <div className="operator-agent-facts"><span><small>conhecimento</small><strong>{sources.length} fontes · {products.length} produtos</strong></span><span><small>tom</small><strong>{draft.tone}</strong></span></div>
+                   <div className="operator-agent-facts"><span><small>informações</small><strong>{sources.length} materiais · {products.length} produtos</strong></span><span><small>jeito de conversar</small><strong>{draft.tone}</strong></span></div>
                 </article>
                 <article className={`operator-usage-card usage-card-${aiUsageState}`} aria-live="polite">
                   <div className="operator-card-heading"><div><span className="operator-label">franquia mensal</span><h2>{aiUsage ? isSuper ? `${aiUsage.used.toLocaleString("pt-BR")} respostas` : `${aiUsage.used.toLocaleString("pt-BR")} de ${(aiUsage.limit ?? 0).toLocaleString("pt-BR")}` : "…"}</h2></div><span className="usage-stamp">{isSuper ? "sem franquia" : currentPlan}</span></div>
@@ -2224,13 +2352,13 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                 <article className="agent-overview">
                   <div className="card-heading"><div><span className="eyebrow">Seu agente</span><h2>{draft.name || "Seu agente"}</h2></div><span className="status-pill"><StatusDot tone={agentStatus === "active" ? "green" : "coral"} /> {agentStatus === "active" ? "Ativo" : identityReady ? "Configuração salva" : "Em configuração"}</span></div>
                   <p className="agent-purpose">{draft.objective}</p>
-                  <div className="agent-facts"><div><span>Tom de voz</span><strong>{draft.tone}</strong></div><div><span>Conhecimento</span><strong>{sources.length} fontes · {products.length} produtos</strong></div><div><span>Qualificação</span><strong>{qualificationQuestions.filter(Boolean).length} perguntas</strong></div></div>
-                  <div className="agent-actions"><button className="button button-primary" type="button" onClick={() => { setStep(3); setView("wizard"); }}>Conversar com {draft.name || "seu agente"}</button><button className="button button-secondary" type="button" onClick={() => { setStep(0); setView("wizard"); }}>Editar agente</button><button className="button button-secondary" type="button" onClick={() => { setStep(1); setView("wizard"); }}>Gerenciar catálogo</button></div>
-                </article>
-                <article className="readiness-card"><span className="eyebrow">Prontidão</span><div className="readiness-score"><strong>{readiness}</strong><span>%</span></div><div className="readiness-track"><span style={{ width: `${readiness}%` }} /></div><ul><li className={identityReady ? "" : "muted-item"}><span className="check">{identityReady ? "✓" : "○"}</span> Negócio definido</li><li className={knowledgeReady ? "" : "muted-item"}><span className="check">{knowledgeReady ? "✓" : "○"}</span> Base ou catálogo conectado</li><li className={behaviorReady ? "" : "muted-item"}><span className="check">{behaviorReady ? "✓" : "○"}</span> Qualificação configurada</li><li className={testReady ? "" : "muted-item"}><span className="check">{testReady ? "✓" : "○"}</span> Teste concluído</li><li className={whatsappReady ? "" : "muted-item"}><span className="check">{whatsappReady ? "✓" : "○"}</span> WhatsApp conectado</li></ul></article>
+                   <div className="agent-facts"><div><span>Jeito de conversar</span><strong>{draft.tone}</strong></div><div><span>Informações</span><strong>{sources.length} materiais · {products.length} produtos</strong></div><div><span>Antes de assumir</span><strong>{qualificationQuestions.filter(Boolean).length} perguntas</strong></div></div>
+                   <div className="agent-actions"><button className="button button-primary" type="button" onClick={() => { setStep(0); setView("wizard"); }}>Configurar e testar</button><button className="button button-secondary" type="button" onClick={() => window.location.assign("/app/configuracoes/whatsapp")}>Conectar WhatsApp</button></div>
+                 </article>
+                 <article className="readiness-card"><span className="eyebrow">Configuração</span><div className="readiness-score"><strong>{readiness}</strong><span>%</span></div><div className="readiness-track"><span style={{ width: `${readiness}%` }} /></div><ul><li className={identityReady ? "" : "muted-item"}><span className="check">{identityReady ? "✓" : "○"}</span> Negócio apresentado</li><li className={knowledgeReady ? "" : "muted-item"}><span className="check">{knowledgeReady ? "✓" : "○"}</span> Informações preparadas</li><li className={behaviorReady ? "" : "muted-item"}><span className="check">{behaviorReady ? "✓" : "○"}</span> Jeito de atender definido</li><li className={testReady ? "" : "muted-item"}><span className="check">{testReady ? "✓" : "○"}</span> Primeira conversa testada</li></ul></article>
                 <article className={`usage-card usage-card-${aiUsageState}`} aria-live="polite"><div className="usage-card-heading"><div><span className="eyebrow">{isSuper ? "Uso mensal" : "Franquia mensal"}</span><h2>{aiUsage ? isSuper ? `${aiUsage.used.toLocaleString("pt-BR")} respostas este mês` : `${aiUsage.used.toLocaleString("pt-BR")} de ${(aiUsage.limit ?? 0).toLocaleString("pt-BR")} respostas` : "Carregando uso…"}</h2></div>{isSuper ? <strong>Sem franquia</strong> : aiUsageState === "warning" ? <strong>{Math.floor(aiUsageRatio * 100)}% da franquia</strong> : aiUsageState === "paused" ? <strong>Agente pausado</strong> : null}</div>{aiUsage ? isSuper ? <p>O acesso comercial é ilimitado; tokens e custos continuam contabilizados.</p> : <><div className="usage-track" role="progressbar" aria-label="Respostas de IA usadas no mês" aria-valuemin={0} aria-valuemax={aiUsage.limit ?? 0} aria-valuenow={Math.min(aiUsage.used, aiUsage.limit ?? 0)}><span style={{ width: `${Math.min(aiUsageRatio * 100, 100)}%` }} /></div><p>{aiUsageState === "paused" ? "A franquia foi atingida. As conversas seguem para atendimento humano." : aiUsageState === "warning" ? "Você chegou a 80% da franquia." : "A contagem reinicia no próximo ciclo."}</p></> : <p>Consultando a franquia vigente do seu plano.</p>}</article>
               </section>
-               <section className="activity-section"><div className="section-heading-row"><div><span className="eyebrow">Próximo passo</span><h2>Deixe a sala pronta para receber</h2></div><button className="text-button" type="button" onClick={() => { setStep(nextStep); setView("wizard"); }}>Continuar →</button></div><div className="activity-list"><div><span className="activity-icon">⌕</span><span><strong>Busca na base</strong><small>Consulta os materiais cadastrados antes de responder</small></span><em>{sources.length ? "Configurado" : "Pendente"}</em></div><div><span className="activity-icon">▧</span><span><strong>Catálogo com foto</strong><small>{products.length ? `${products.length} produtos com preço e disponibilidade` : "Mostre produtos reais pelo WhatsApp"}</small></span><em>{products.length ? "Configurado" : "Pendente"}</em></div><div><span className="activity-icon">?</span><span><strong>Qualificação natural</strong><small>Coleta até três informações antes da transferência</small></span><em>{behaviorReady ? "Configurado" : "Pendente"}</em></div><div><span className="activity-icon">↗</span><span><strong>Transferência humana</strong><small>Reconhece limites e coloca a conversa na fila humana</small></span><em>{enabledTools.includes("transferir_humano") ? "Configurado" : "Pendente"}</em></div></div></section>
+                <section className="activity-section"><div className="section-heading-row"><div><span className="eyebrow">Seu atendimento</span><h2>Uma configuração simples, pronta para evoluir</h2></div><button className="text-button" type="button" onClick={() => { setStep(0); setView("wizard"); }}>Ajustar →</button></div><div className="activity-list"><div><span className="activity-icon">⌕</span><span><strong>Informações confirmadas</strong><small>{readySources.length ? `${readySources.length} material${readySources.length === 1 ? " pronto" : "is prontos"} para consulta` : "Adicione respostas que seus clientes sempre pedem"}</small></span><em>{readySources.length ? "Pronto" : draft.offeringType === "services" || draft.offeringType === "both" ? "Necessário" : "Opcional"}</em></div><div><span className="activity-icon">▧</span><span><strong>Produtos com foto</strong><small>{products.length ? `${products.length} produto${products.length === 1 ? "" : "s"} com preço` : "Adicione quando quiser mostrar produtos"}</small></span><em>{products.length ? "Pronto" : draft.offeringType === "products" || draft.offeringType === "both" ? "Necessário" : "Opcional"}</em></div><div><span className="activity-icon">?</span><span><strong>Perguntas antes de assumir</strong><small>{qualificationQuestions.filter(Boolean).length ? `${qualificationQuestions.filter(Boolean).length} pergunta${qualificationQuestions.filter(Boolean).length === 1 ? "" : "s"} escolhida${qualificationQuestions.filter(Boolean).length === 1 ? "" : "s"}` : "A Umi responde sem fazer perguntas extras"}</small></span><em>Definido</em></div><div><span className="activity-icon">↗</span><span><strong>Chamar uma pessoa</strong><small>Você entra quando faltar informação ou o cliente pedir</small></span><em>Sempre ativo</em></div></div></section>
             </>
           )}
             </>
@@ -2242,302 +2370,261 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
   }
 
   if (view === "wizard") {
-    const inAppShell = mode === "edit";
-    const wizardFooter = (
-      <footer className="wizard-footer" aria-label="Navegação das etapas">
-        {step === 0 && inAppShell ? (
-          <span aria-hidden="true" />
-        ) : (
-          <button className="button button-secondary" type="button" disabled={savingAgent || savingProduct} onClick={() => step === 0 ? void saveAndExit() : setStep((current) => current - 1)}>{step === 0 ? "Salvar e sair" : "Voltar"}</button>
-        )}
-        {step < steps.length - 1 ? (
-          <button className="button button-primary" type="button" disabled={!canContinue || savingAgent || savingProduct || uploading} onClick={() => void continueWizard()}>{savingAgent || savingProduct ? "Salvando…" : "Continuar"} <span aria-hidden="true">→</span></button>
-        ) : (
-          <button className="button button-primary" type="button" disabled={savingAgent} onClick={() => void finishAgent()}>{savingAgent ? "Salvando…" : "Salvar e ir ao painel"} <span aria-hidden="true">✓</span></button>
-        )}
-      </footer>
-    );
-    return (
-      <main className={inAppShell ? "app-shell" : "wizard-shell"}>
-        <Toaster />
-        {inAppShell ? appSidebar : (
-          <aside className="wizard-aside">
-            <button className="brand-button" type="button" onClick={() => window.location.assign("/")}>
-              <Brand />
-            </button>
-            <div className="wizard-intro">
-              <span className="eyebrow">Novo agente</span>
-              <h1>Vamos criar alguém que atende como você.</h1>
-               <p>Cinco passos, sem programação. Você pode ajustar tudo antes de conectar.</p>
-            </div>
-            <ol className="wizard-steps">
-              {steps.map((label, index) => (
-                <li key={label} className={index === step ? "current" : index < step ? "done" : ""}>
-                  <button type="button" onClick={() => setStep(index)} aria-current={index === step ? "step" : undefined}>
-                    <span>{index < step ? "✓" : index + 1}</span>
-                    <div><strong>{label}</strong><small>{index === 0 ? "Quem é o agente" : index === 1 ? "O que ele sabe e vende" : index === 2 ? "Como qualifica e transfere" : index === 3 ? "Converse antes de publicar" : "Conecte o número de atendimento"}</small></div>
-                  </button>
-                </li>
-              ))}
-            </ol>
-            <div className="wizard-aside-note">
-              <span aria-hidden="true">✦</span>
-              <p><strong>Você está no controle.</strong> O agente só usa as fontes, produtos e ações que você aprovar.</p>
-            </div>
-          </aside>
-        )}
+    if (!accountLoaded) {
+      return (
+        <main className={mode === "onboarding" ? "setup-shell" : "app-shell"}>
+          <Toaster />
+          {mode === "edit" ? appSidebar : null}
+          <section className="setup-loading" aria-label="Carregando seu agente" role="status">
+            <Skeleton style={{ height: 30, width: 180 }} />
+            <Skeleton style={{ height: 68, width: "min(620px, 100%)" }} />
+            <Skeleton style={{ height: 420, width: "100%" }} />
+          </section>
+          {mode === "edit" ? bottomNav : null}
+        </main>
+      );
+    }
 
-        <section className={inAppShell ? "dashboard-main agent-editor" : "wizard-main"}>
-          {inAppShell ? (
-            <>
-              <header className="editor-header">
-                <div>
-                  <span className="eyebrow">Meu agente</span>
-                  <h1>{draft.name || "Seu agente"}</h1>
-                </div>
-                <button className="back-link" type="button" onClick={exitWizard}>← Voltar ao painel</button>
-              </header>
-              <nav className="step-tabs" aria-label="Etapas do agente">
-                {steps.map((label, index) => (
-                  <button key={label} type="button" className={`step-tab ${index === step ? "active" : index < step ? "done" : ""}`} onClick={() => setStep(index)} aria-current={index === step ? "step" : undefined}>
-                    <span>{index < step ? "✓" : index + 1}</span> {label}
-                  </button>
-                ))}
-              </nav>
-            </>
-          ) : (
-            <>
-              <header className="wizard-topbar">
-                <button className="back-link" type="button" onClick={exitWizard}>← Voltar ao painel</button>
-                <span>Etapa {step + 1} de {steps.length}</span>
-              </header>
-              <div className="mobile-progress" aria-label={`Etapa ${step + 1} de ${steps.length}`}>
-                <span style={{ width: progress }} />
-              </div>
-            </>
-          )}
+    const includesServices = draft.offeringType === "services" || draft.offeringType === "both";
+    const includesProducts = draft.offeringType === "products" || draft.offeringType === "both";
+    const hasPreparingSources = sources.some((source) => source.status === "indexing");
+    const firstQuestion = qualificationQuestions.find((question) => question.trim()) ?? "";
+    const testPrompts = draft.offeringType === "products"
+      ? ["Quais opções vocês têm?", "Quanto custa?", "Quero falar com uma pessoa"]
+      : draft.offeringType === "both"
+        ? ["Que opções vocês recomendam?", "Como funciona o atendimento?", "Quero falar com uma pessoa"]
+        : ["Como funciona o atendimento?", "Vocês atendem na minha região?", "Quero falar com uma pessoa"];
 
-          <div className={`wizard-content ${step === 3 ? "wizard-content-wide" : ""}`}>
-            {step === 0 && (
-              <section aria-labelledby="identity-title">
-                <span className="eyebrow">01 · Negócio</span>
-                <h2 id="identity-title">Conte como seu negócio atende.</h2>
-                <p className="section-lead">Isso orienta a personalidade e deixa cada resposta mais coerente com seu negócio.</p>
-                <div className="form-grid">
-                  <label className="field"><span>Nome do agente</span><input value={draft.name} onChange={(event) => updateDraft("name", event.target.value)} placeholder="Ex.: Lia" /></label>
-                  <label className="field"><span>Nome do negócio</span><input value={draft.company} onChange={(event) => updateDraft("company", event.target.value)} placeholder="Ex.: Pronto Lar" /></label>
-                  <label className="field"><span>Tom de voz</span><select value={draft.tone} onChange={(event) => updateDraft("tone", event.target.value)}><option>Acolhedor e objetivo</option><option>Próximo e descontraído</option><option>Profissional e direto</option><option>Calmo e didático</option></select></label>
-                  <label className="field field-full"><span>Principal objetivo</span><textarea value={draft.objective} onChange={(event) => updateDraft("objective", event.target.value)} rows={3} /></label>
-                </div>
-                <div className="live-preview"><span className="avatar avatar-agent">{draft.name.slice(0, 1).toUpperCase() || "U"}</span><div><small>Primeira mensagem</small><p>Sou o assistente virtual da {draft.company || "sua empresa"}, operado com IA. Posso errar. Não envie senhas ou dados de cartão. Digite HUMANO para falar com uma pessoa. Privacidade: {draft.privacyUrl || "adicione o link da sua empresa"}.</p></div></div>
-              </section>
-            )}
-
-            {step === 1 && (
-              <section aria-labelledby="knowledge-title">
-                <span className="eyebrow">02 · Conhecimento</span>
-                <h2 id="knowledge-title">Mostre o que seu agente sabe e vende.</h2>
-                <p className="section-lead">Adicione documentos, uma nota ou produtos. Fontes explicam seu negócio; o catálogo confirma foto, preço e disponibilidade.</p>
-                <label className="upload-zone">
-                  <input type="file" multiple accept=".pdf,.docx,.txt,.md" onChange={addFiles} disabled={uploading} />
-                  <span className="upload-icon" aria-hidden="true">↑</span>
-                  <strong>{uploading ? "Enviando e indexando..." : "Solte arquivos aqui ou clique para escolher"}</strong>
-                  <small>PDF, DOCX, TXT ou MD · até 10 MB por arquivo</small>
-                </label>
-                <div className="or-divider"><span>ou cole uma informação</span></div>
-                <div className="url-row"><label className="field"><span>Nota do negócio</span><textarea rows={3} value={sourceText} onChange={(event) => setSourceText(event.target.value)} placeholder="Ex.: atendemos de segunda a sexta, das 8h às 18h." /></label><button className="button button-secondary" type="button" disabled={!sourceText.trim() || uploading} onClick={addTextSource}>Adicionar</button></div>
-                {knowledgeError && <p className="inline-error" role="alert">{knowledgeError}</p>}
-                <div className="source-list" aria-live="polite">
-                  {sources.map((source) => (
-                    <div key={source.id}><span className="file-mark">{source.name.includes(".") ? source.name.split(".").pop()?.toUpperCase() : "TXT"}</span><span><strong>{source.name}</strong><small className={`source-status source-status-${source.status}`}>{source.status === "ready" ? "Pronta para consulta" : source.status === "indexing" ? "OpenAI está indexando" : source.status === "error" ? "Falha ao indexar · tente novamente no teste" : "Será indexada no primeiro teste"}</small></span><button type="button" aria-label={`Remover ${source.name}`} disabled={uploading} onClick={() => void removeSource(source)}>×</button></div>
-                  ))}
-                </div>
-                <div className="or-divider"><span>ou monte seu catálogo</span></div>
-                <section className="settings-card" aria-labelledby="catalog-title">
-                  <div className="section-heading-row">
-                    <div><span className="eyebrow">Catálogo multimodal</span><h2 id="catalog-title">Produtos com foto e preço</h2></div>
-                    <span className="status-pill">{products.length} de 100</span>
-                  </div>
-                   <p>O agente usa os dados cadastrados daqui para mostrar até três produtos pelo WhatsApp.</p>
-                  <form ref={catalogFormRef} onSubmit={saveProduct}>
-                    <div className="form-grid">
-                      <label className="field"><span>Nome do produto</span><input required maxLength={120} value={productForm.name} onChange={(event) => setProductForm((current) => ({ ...current, name: event.target.value }))} placeholder="Ex.: Vestido midi azul" /></label>
-                      <label className="field"><span>Preço</span><input required type="number" inputMode="decimal" min="0" step="0.01" value={productForm.price} onChange={(event) => setProductForm((current) => ({ ...current, price: event.target.value }))} placeholder="199,90" /></label>
-                      <label className="field"><span>SKU <small>opcional</small></span><input maxLength={80} value={productForm.sku} onChange={(event) => setProductForm((current) => ({ ...current, sku: event.target.value }))} placeholder="VES-AZ-M" /></label>
-                      <label className="field field-full"><span>Descrição <small>opcional</small></span><textarea rows={3} maxLength={1000} value={productForm.description} onChange={(event) => setProductForm((current) => ({ ...current, description: event.target.value }))} placeholder="Tecido, caimento e outros detalhes confirmados." /></label>
-                      <label className="field field-full"><span>Opções <small>opcional · uma por linha</small></span><textarea rows={3} value={productForm.options} onChange={(event) => setProductForm((current) => ({ ...current, options: event.target.value }))} placeholder={"Azul · P\nAzul · M\nPreto · G"} /></label>
-                    </div>
-                    <label className="upload-zone" style={{ marginTop: 17 }}>
-                      <input ref={productPhotoRef} type="file" accept="image/jpeg,image/png" required={!editingProductId} onChange={selectProductPhoto} disabled={savingProduct} />
-                      <span className="upload-icon" aria-hidden="true">▧</span>
-                      <strong>{productPhoto ? productPhoto.name : editingProductId ? "Clique para substituir a foto" : "Adicione a foto do produto"}</strong>
-                      <small>JPG ou PNG · até 5 MB · uma foto por produto</small>
-                    </label>
-                    <label className="tool-option" style={{ marginTop: 17 }}>
-                      <span className="tool-icon" aria-hidden="true">✓</span>
-                       <span><strong>Disponível para recomendar</strong><small>Desmarque para parar de recomendar; o agente ainda pode informar preço e indisponibilidade quando perguntarem pelo item.</small></span>
-                      <input type="checkbox" checked={productForm.available} onChange={(event) => setProductForm((current) => ({ ...current, available: event.target.checked }))} />
-                    </label>
-                    <div className="agent-actions">
-                      <button className="button button-primary" type="submit" disabled={savingProduct || catalogLoading || (!editingProductId && products.length >= 100)}>{savingProduct ? "Salvando…" : editingProductId ? "Salvar alterações" : "Adicionar produto"}</button>
-                      {editingProductId ? <button className="button button-secondary" type="button" disabled={savingProduct} onClick={resetProductForm}>Cancelar edição</button> : null}
-                      {editingProductId ? <button className="text-button" type="button" disabled={savingProduct || Boolean(deletingProductId)} onClick={() => { const product = products.find((item) => item.id === editingProductId); if (product) void deleteProduct(product); }}>{deletingProductId === editingProductId ? "Excluindo…" : "Excluir produto"}</button> : null}
-                    </div>
-                  </form>
-                  {catalogError ? <p className="inline-error" role="alert">{catalogError}</p> : null}
-                  <div className="source-list" aria-live="polite">
-                    {catalogLoading ? <p>Carregando catálogo…</p> : null}
-                    {!catalogLoading && !products.length ? <p>Nenhum produto cadastrado. A foto, o nome e o preço são suficientes para começar.</p> : null}
-                    {products.map((product) => (
-                      <div key={product.id}>
-                        {product.imageUrl ? <Image className="file-mark" unoptimized src={product.imageUrl} width={36} height={36} alt="" /> : <span className="file-mark">IMG</span>}
-                        <span><strong>{product.name} · {brl.format(product.priceCents / 100)}</strong><small>{product.available ? "Disponível" : "Indisponível"}{product.sku ? ` · SKU ${product.sku}` : ""}</small></span>
-                        <button type="button" aria-label={`Editar ${product.name}`} disabled={savingProduct || Boolean(deletingProductId)} onClick={() => editProduct(product)}>✎</button>
-                      </div>
-                    ))}
-                  </div>
-                </section>
-              </section>
-            )}
-
-            {step === 2 && (
-              <section aria-labelledby="behavior-title">
-                <span className="eyebrow">03 · Comportamento</span>
-                <h2 id="behavior-title">Defina como ele conversa e age.</h2>
-                <p className="section-lead">A conversa fica natural; as ações continuam previsíveis e visíveis para você.</p>
-                <label className="field"><span>Orientações importantes</span><textarea value={draft.instructions} onChange={(event) => updateDraft("instructions", event.target.value)} rows={5} /></label>
-                <label className="field privacy-field"><span>Política de privacidade da sua empresa <small>opcional no teste</small></span><input type="url" value={draft.privacyUrl} onChange={(event) => updateDraft("privacyUrl", event.target.value)} placeholder="https://suaempresa.com.br/privacidade" /></label>
-                <fieldset className="qualification-fieldset">
-                  <legend>Perguntas de qualificação <small>até 3</small></legend>
-                  {qualificationQuestions.map((question, index) => (
-                    <label className="field" key={index}><span>Pergunta {index + 1}</span><input value={question} maxLength={140} onChange={(event) => updateQuestion(index, event.target.value)} placeholder="Deixe em branco para não perguntar" /></label>
-                  ))}
-                  <p>O agente faz uma pergunta por vez e respeita o contexto da conversa.</p>
-                </fieldset>
-                <fieldset className="tool-fieldset">
-                  <legend>Ações permitidas</legend>
-                  {toolOptions.map((tool) => (
-                    <label key={tool.id} className="tool-option">
-                      <span className="tool-icon" aria-hidden="true">↗</span>
-                      <span><strong>{tool.name}</strong><small>{tool.description}</small></span>
-                      <input type="checkbox" checked readOnly aria-label="Transferência humana sempre ativa" />
-                    </label>
-                  ))}
-                </fieldset>
-                 <div className="safety-note"><span aria-hidden="true">✓</span><p><strong>Limite seguro ativado.</strong> Se faltar informação confiável ou a conversa sair do escopo, {draft.name || "o agente"} pede contexto ou transfere para alguém.</p></div>
-              </section>
-            )}
-
-            {step === 3 && (
-              <section className="test-layout" aria-labelledby="test-title">
-                <div className="test-copy">
-                  <span className="eyebrow">04 · Teste</span>
-                  <h2 id="test-title">Converse com {draft.name || "seu agente"}.</h2>
-                  <p className="section-lead">Teste por texto dúvidas reais, a qualificação e o pedido de atendimento humano antes de conectar.</p>
-                   <div className="safety-note"><span aria-hidden="true">◉</span><p><strong>Imagem e áudio usam o WhatsApp real.</strong> Depois da conexão, o agente entende textos, fotos, mensagens de voz e áudios compatíveis, e responde em texto ou com fotos cadastradas. Este simulador não envia arquivos.</p></div>
-                  <div className="test-prompts">
-                    <span>Experimente:</span>
-                    {["Vocês atendem no Centro?", "Preciso de um orçamento", "Quero falar com uma pessoa"].map((prompt) => <button type="button" key={prompt} onClick={() => setTestInput(prompt)}>{prompt}</button>)}
-                  </div>
-                  <div className="trace-card">
-                    <span className="eyebrow">Por trás da resposta</span>
-                    <div><span className="check">✓</span><p><strong>Modelo</strong><small>gpt-5.6-luna · reasoning none</small></p></div>
-                    <div><span className="check">{lastAssistant?.source ? "✓" : "○"}</span><p><strong>Fonte recuperada</strong><small>{lastAssistant?.source ?? "aguardando pergunta"}</small></p></div>
-                    <div><span className="check">{lastAssistant?.tool ? "✓" : "○"}</span><p><strong>Ação executada</strong><small>{lastAssistant?.tool ?? "nenhuma ação nesta conversa"}</small></p></div>
-                  </div>
-                </div>
-                <div className="chat-card">
-                  <header><span className="avatar avatar-agent">{draft.name.slice(0, 1).toUpperCase() || "U"}</span><span><strong>{draft.name || "Seu agente"}</strong><small><StatusDot /> Online para teste</small></span><em>OpenAI · GPT-5.6 Luna</em></header>
-                  <div className="chat-body" aria-live="polite">
-                    <div className="day-label">Hoje</div>
-                    {!messages.length && <div className="chat-empty"><strong>Pronta para conversar.</strong><span>Escolha uma sugestão ou escreva sua própria pergunta.</span></div>}
-                    {messages.map((message, index) => (
-                      <div className={`message message-${message.role}`} key={`${message.text}-${index}`}>
-                        <p>{message.text}</p>
-                        {message.tool && <span className="message-meta">⌘ {message.tool}</span>}
-                        {message.source && <span className="message-meta">▤ Fonte: {message.source}</span>}
-                      </div>
-                    ))}
-                    {typing && <div className="typing" aria-label={`${draft.name || "O agente"} está digitando`}><i /><i /><i /></div>}
-                    {chatError && <div className="chat-error" role="alert">{chatError}</div>}
-                  </div>
-                  <form className="chat-input" onSubmit={sendTest}>
-                    <label className="sr-only" htmlFor="test-message">Mensagem de teste</label>
-                    <input id="test-message" value={testInput} onChange={(event) => setTestInput(event.target.value)} placeholder={`Converse com ${draft.name || "seu agente"}...`} />
-                    <button type="submit" disabled={!testInput.trim() || typing} aria-label="Enviar mensagem">→</button>
-                  </form>
-                </div>
-              </section>
-            )}
-
-            {step === 4 && (
-              <section aria-labelledby="whatsapp-title">
-                <span className="eyebrow">05 · WhatsApp</span>
-                <h2 id="whatsapp-title">Conecte seu WhatsApp.</h2>
-                <p className="section-lead">Vincule o número de atendimento. A Umi não pede sua senha do WhatsApp.</p>
-                <div className="whatsapp-connect-card" data-state={whatsappError ? "error" : whatsappState}>
-                  <span className="whatsapp-mark" aria-hidden="true">{whatsappState === "connected" ? "✓" : "W"}</span>
-                  <div className="whatsapp-connect-copy" role="status" aria-live="polite" aria-atomic="true">
-                    <strong>{whatsappStatus.title}</strong>
-                    <p>{whatsappStatus.detail}</p>
-                  </div>
-                  {(whatsappState === "idle" || whatsappState === "error") && (pairingMode === "qr" || whatsappMethod === "embedded_signup") ? (
-                    <button className="button button-primary" type="button" onClick={() => void connectWhatsapp()}>{whatsappState === "error" ? "Tentar novamente" : "Iniciar conexão"}</button>
-                  ) : (
-                    <span className="whatsapp-state-badge"><i aria-hidden="true" />{(whatsappState === "idle" || whatsappState === "error") && pairingMode === "code" && whatsappMethod === "qr" ? "Informe o número" : whatsappStatus.label}</span>
-                  )}
-                </div>
-
-                {showWhatsappPairing && whatsappMethod === "qr" && (
-                  <div className="pair-method-toggle" role="tablist" aria-label="Método de conexão">
-                    <button role="tab" aria-selected={pairingMode === "qr"} className={pairingMode === "qr" ? "active" : ""} type="button" onClick={() => { pairingRequestRef.current += 1; setRequestingCode(false); setPairingMode("qr"); setPairingCode(null); setWhatsappError(""); }}>Ler QR Code</button>
-                    <button role="tab" aria-selected={pairingMode === "code"} className={pairingMode === "code" ? "active" : ""} type="button" onClick={() => { setPairingMode("code"); setWhatsappError(""); }}>Digitar código</button>
-                  </div>
-                )}
-
-                {pairingMode === "qr" && whatsappMethod === "qr" && whatsappQr ? (
-                  <div className="whatsapp-qr" aria-labelledby="whatsapp-qr-title">
-                    <h3 id="whatsapp-qr-title">Leia o código no WhatsApp</h3>
-                    {/* A data URL efêmera não pode passar pelo otimizador de imagens. */}
-                    <img src={whatsappQr} alt="Código QR para conectar o WhatsApp" width="320" height="320" /* eslint-disable-line @next/next/no-img-element */ />
-                    <ol><li>Abra o WhatsApp no celular.</li><li>Acesse Aparelhos conectados.</li><li>Toque em Conectar um aparelho e leia o código.</li></ol>
-                    {(whatsappState === "qr" || whatsappState === "connecting") && <p className="connect-waiting" aria-live="polite">Aguardando a confirmação da conexão.</p>}
-                  </div>
-                ) : null}
-
-                {pairingMode === "code" && showWhatsappPairing && whatsappMethod === "qr" ? (
-                  <div className="whatsapp-pair-code" aria-labelledby="whatsapp-pair-title">
-                    <h3 id="whatsapp-pair-title">Conectar com código</h3>
-                    <p className="muted">Ideal para quem está no celular: informe o número e mostraremos um código de 8 dígitos para digitar no WhatsApp.</p>
-                    <label className="field">
-                      <span>Número do WhatsApp</span>
-                       <input type="tel" inputMode="numeric" autoComplete="tel" placeholder="(11) 91234-5678" value={pairPhone} disabled={requestingCode} onChange={(event) => { pairingRequestRef.current += 1; setPairPhone(maskBrPhone(event.target.value)); setPairingCode(null); setWhatsappError(""); }} />
-                    </label>
-                    {pairingCode ? (
-                      <div className="pairing-code-display" role="status">
-                        <span className="pairing-code-value">{pairingCode}</span>
-                        <button className="button button-ghost" type="button" onClick={() => void navigator.clipboard?.writeText(pairingCode)}>Copiar código</button>
-                      </div>
-                    ) : null}
-                    <ol className="pair-steps"><li>Abra o WhatsApp → Ajustes (ou Configuração) → Aparelhos conectados.</li><li>Toque em <strong>Conectar um aparelho</strong>.</li><li>Toque em <strong>Conectar com número de telefone</strong> e digite o código acima.</li></ol>
-                    <button className="button button-primary" type="button" disabled={requestingCode} onClick={() => void startAndPair()}>{requestingCode ? "Gerando…" : pairingCode ? "Gerar novo código" : "Gerar código"}</button>
-                    {pairingCode && (whatsappState === "qr" || whatsappState === "connecting") ? <p className="connect-waiting" aria-live="polite">Aguardando você digitar o código no WhatsApp.</p> : null}
-                  </div>
-                ) : null}
-
-                {whatsappError && <p className="inline-error" role="alert">{whatsappError}</p>}
-                {showWhatsappPairing ? <div className="connection-notes">
-                  <h3>Antes de conectar</h3>
-                  <ul><li>Use um número brasileiro (+55) dedicado ao atendimento.</li><li>Mantenha o celular conectado à internet durante a configuração.</li><li>Fora da janela de atendimento de 24 horas, mensagens livres são bloqueadas.</li><li>Você pode assumir qualquer conversa pela inbox.</li></ul>
-                </div> : null}
-              </section>
-            )}
+    const settingsFields = (
+      <div className="setup-review" ref={draftReviewRef} tabIndex={-1}>
+        <div className="setup-review-heading">
+          <div><span className="setup-kicker">Sua primeira versão</span><h3>Revise antes de continuar.</h3></div>
+          <span className={draftSaved ? "setup-saved-mark" : "setup-unsaved-mark"} role="status" aria-live="polite">{draftSaved ? "Rascunho salvo" : "Alterações não salvas"}</span>
+        </div>
+        <div className="form-grid">
+          <label className="field"><span>Nome de quem responde</span><input value={draft.name} maxLength={80} onChange={(event) => updateDraft("name", event.target.value)} placeholder="Ex.: Lia" /></label>
+          <label className="field"><span>Nome da empresa</span><input value={draft.company} maxLength={120} onChange={(event) => updateDraft("company", event.target.value)} placeholder="Ex.: Pronto Lar" /></label>
+          <label className="field field-full"><span>Como apresentar seu negócio</span><textarea value={draft.objective} maxLength={2000} onChange={(event) => updateDraft("objective", event.target.value)} rows={4} placeholder="Explique o que sua empresa oferece e para quem." /></label>
+        </div>
+        {mode === "edit" ? <fieldset className="offering-choice setup-editor-offering"><legend>O que sua empresa oferece?</legend><div>{offeringOptions.map((option) => <label className={draft.offeringType === option.value ? "selected" : ""} key={option.value}><input type="radio" name="editor-offering-type" value={option.value} checked={draft.offeringType === option.value} onChange={() => updateDraft("offeringType", option.value)} /><span><strong>{option.title}</strong><small>{option.description}</small></span></label>)}</div></fieldset> : null}
+        <fieldset className="setup-choice-group">
+          <legend>Como a conversa deve soar?</legend>
+          <div className="tone-choice-grid">
+            {toneOptions.map((tone) => (
+              <label className={draft.tone === tone ? "selected" : ""} key={tone}>
+                <input type="radio" name="agent-tone" value={tone} checked={draft.tone === tone} onChange={() => updateDraft("tone", tone)} />
+                <strong>{tone}</strong><small>{previewReply(tone, firstQuestion)}</small>
+              </label>
+            ))}
           </div>
+        </fieldset>
+        <fieldset className="setup-question-group">
+          <legend>O que você precisa saber antes de entrar na conversa? <small>até 3 perguntas</small></legend>
+          {qualificationQuestions.map((question, index) => (
+            <label className="field" key={index}><span>Pergunta {index + 1}</span><input value={question} maxLength={240} onChange={(event) => updateQuestion(index, event.target.value)} placeholder={index === 0 ? "Ex.: Em qual bairro será o atendimento?" : "Deixe em branco se não precisar"} /></label>
+          ))}
+          <p>A Umi pergunta uma coisa por vez e não repete o que o cliente já contou.</p>
+        </fieldset>
+        <div className="human-handoff-card">
+          <span aria-hidden="true">↗</span><div><strong>Você continua no controle</strong><p>Se faltar uma informação segura ou alguém pedir ajuda, a conversa vai para você.</p></div><em>Sempre ativo</em>
+        </div>
+        <details className="setup-details">
+          <summary>Detalhes e privacidade</summary>
+          <div className="setup-details-body">
+            <label className="field"><span>Cuidados importantes no atendimento</span><textarea value={draft.instructions} maxLength={3000} onChange={(event) => updateDraft("instructions", event.target.value)} rows={5} /></label>
+            <label className="field"><span>Página de privacidade <small>opcional por enquanto</small></span><input type="url" value={draft.privacyUrl} onChange={(event) => updateDraft("privacyUrl", event.target.value)} placeholder="https://suaempresa.com.br/privacidade" /></label>
+          </div>
+        </details>
+      </div>
+    );
 
-          {agentError ? <p className="wizard-save-error" role="alert">{agentError}</p> : null}
-          {wizardFooter}
+    const conversationMirror = (
+      <aside className={`setup-mirror ${identityReady ? "is-ready" : ""}`} aria-label="Prévia do atendimento">
+        <header><span><i aria-hidden="true" />Ensaio da conversa</span><em>prévia</em></header>
+        <div className="setup-mirror-body">
+          <div className="mirror-day">Hoje</div>
+          <div className="mirror-message mirror-message-user">{includesProducts ? "Oi! Quais opções vocês têm?" : "Oi! Queria saber como funciona o atendimento."}</div>
+          <div className="mirror-agent-row">
+            <span className="avatar avatar-agent">{draft.name.slice(0, 1).toUpperCase() || "U"}</span>
+            <div className="mirror-message mirror-message-agent"><strong>{draft.name || "Seu agente"}</strong>{previewReply(draft.tone, firstQuestion)}</div>
+          </div>
+        </div>
+        <footer>
+          <span><small>Jeito de conversar</small><strong>{draft.tone || "A definir"}</strong></span>
+          <span><small>O que oferece</small><strong>{offeringLabel(draft.offeringType)}</strong></span>
+          <p>A primeira mensagem também avisa que o atendimento é automático e que você pode assumir a conversa.</p>
+        </footer>
+      </aside>
+    );
+
+    const productFormFields = (
+      <form ref={catalogFormRef} className="setup-product-form" onSubmit={saveProduct}>
+        <div className="form-grid">
+          <label className="field"><span>Nome do produto</span><input required maxLength={120} value={productForm.name} onChange={(event) => setProductForm((current) => ({ ...current, name: event.target.value }))} placeholder="Ex.: Vestido midi azul" /></label>
+          <label className="field"><span>Preço</span><input required type="number" inputMode="decimal" min="0" step="0.01" value={productForm.price} onChange={(event) => setProductForm((current) => ({ ...current, price: event.target.value }))} placeholder="199,90" /></label>
+          {mode === "edit" ? <label className="field"><span>Código interno <small>opcional</small></span><input maxLength={80} value={productForm.sku} onChange={(event) => setProductForm((current) => ({ ...current, sku: event.target.value }))} placeholder="Ex.: VES-AZ-M" /></label> : null}
+          <label className="field field-full"><span>Descrição <small>opcional</small></span><textarea rows={3} maxLength={1000} value={productForm.description} onChange={(event) => setProductForm((current) => ({ ...current, description: event.target.value }))} placeholder="Detalhes que ajudam alguém a escolher." /></label>
+          {mode === "edit" ? <label className="field field-full"><span>Opções <small>uma por linha</small></span><textarea rows={3} value={productForm.options} onChange={(event) => setProductForm((current) => ({ ...current, options: event.target.value }))} placeholder={"Azul · P\nAzul · M\nPreto · G"} /></label> : null}
+        </div>
+        <label className="upload-zone setup-photo-upload">
+          <input ref={productPhotoRef} type="file" accept="image/jpeg,image/png" required={!editingProductId} onChange={selectProductPhoto} disabled={savingProduct} />
+          <span className="upload-icon" aria-hidden="true">▧</span>
+          <strong>{productPhoto ? productPhoto.name : editingProductId ? "Escolher outra foto" : "Escolher foto do produto"}</strong>
+          <small>JPG ou PNG · até 5 MB</small>
+        </label>
+        {mode === "edit" ? <label className="tool-option setup-availability"><span className="tool-icon" aria-hidden="true">✓</span><span><strong>Pode ser recomendado</strong><small>Desmarque quando o item não estiver disponível.</small></span><input type="checkbox" checked={productForm.available} onChange={(event) => setProductForm((current) => ({ ...current, available: event.target.checked }))} /></label> : null}
+        <div className="agent-actions">
+          <button className="button button-primary" type="submit" disabled={savingProduct || catalogLoading || (!editingProductId && products.length >= 100)}>{savingProduct ? "Salvando…" : editingProductId ? "Salvar alterações" : "Adicionar produto"}</button>
+          {editingProductId ? <button className="button button-secondary" type="button" disabled={savingProduct} onClick={resetProductForm}>Cancelar</button> : null}
+          {editingProductId ? <button className="text-button" type="button" disabled={savingProduct || Boolean(deletingProductId)} onClick={() => { const product = products.find((item) => item.id === editingProductId); if (product) void deleteProduct(product); }}>{deletingProductId === editingProductId ? "Excluindo…" : "Excluir produto"}</button> : null}
+        </div>
+      </form>
+    );
+
+    const knowledgeSection = (
+      <div className="setup-knowledge-stack">
+        {includesServices ? <section className="setup-card setup-knowledge-card" aria-labelledby="service-knowledge-title">
+          <div className="setup-card-heading"><div><span className="setup-kicker">Informações do atendimento</span><h3 id="service-knowledge-title">O que seus clientes mais precisam saber?</h3></div><span className={readySources.length ? "setup-done" : "setup-pending"}>{readySources.length ? "Pronto" : "Falta adicionar"}</span></div>
+          <p>Horários, regiões atendidas, serviços, condições e respostas que você repete todos os dias.</p>
+          <div className="url-row"><label className="field"><span>Escreva uma informação</span><textarea rows={4} value={sourceText} onChange={(event) => setSourceText(event.target.value)} placeholder="Ex.: Atendemos de segunda a sexta, das 8h às 18h, em toda a zona sul." /></label><button className="button button-secondary" type="button" disabled={!sourceText.trim() || uploading} onClick={addTextSource}>{uploading ? "Preparando…" : "Adicionar"}</button></div>
+          <div className="or-divider"><span>ou use materiais que você já tem</span></div>
+          <label className="upload-zone">
+            <input type="file" multiple accept=".pdf,.docx,.txt,.md" onChange={addFiles} disabled={uploading} />
+            <span className="upload-icon" aria-hidden="true">↑</span>
+            <strong>{uploading ? "Preparando seus materiais…" : "Escolher arquivos"}</strong>
+            <small>PDF, DOCX, TXT ou MD · até 10 MB cada</small>
+          </label>
+          {knowledgeError ? <p className="inline-error" role="alert">{knowledgeError}</p> : null}
+          <div className="source-list" aria-live="polite">
+            {sources.map((source) => <div key={source.id}><span className="file-mark">{source.name.includes(".") ? source.name.split(".").pop()?.toUpperCase() : "TXT"}</span><span><strong>{source.name}</strong><small className={`source-status source-status-${source.status}`}>{source.status === "ready" ? "Pronto para responder" : source.status === "indexing" ? "Preparando material" : source.status === "error" ? "Não foi possível usar este material" : "Aguardando envio"}</small></span><button type="button" aria-label={`Remover ${source.name}`} disabled={uploading} onClick={() => void removeSource(source)}>×</button></div>)}
+          </div>
+          {hasPreparingSources ? <button className="text-button setup-refresh-status" type="button" disabled={checkingKnowledge} onClick={() => void pollKnowledge()}>{checkingKnowledge ? "Verificando…" : "Atualizar estado"}</button> : null}
+        </section> : null}
+
+        {includesProducts ? <section className="setup-card setup-catalog-card" aria-labelledby="catalog-title">
+          <div className="setup-card-heading"><div><span className="setup-kicker">Produtos</span><h3 id="catalog-title">Mostre uma opção real.</h3></div><span className={products.length ? "setup-done" : "setup-pending"}>{products.length ? `${products.length} cadastrado${products.length === 1 ? "" : "s"}` : "Falta adicionar"}</span></div>
+          <p>Foto, nome e preço bastam para começar. Você pode completar o catálogo depois.</p>
+          {mode === "onboarding" && products.length && !editingProductId ? <details className="setup-details setup-add-another"><summary>Adicionar outro produto</summary><div className="setup-details-body">{productFormFields}</div></details> : productFormFields}
+          {catalogError ? <p className="inline-error" role="alert">{catalogError}</p> : null}
+          <div className="source-list setup-product-list" aria-live="polite">
+            {catalogLoading ? <p>Carregando produtos…</p> : null}
+            {products.map((product) => <div key={product.id}>{product.imageUrl ? <Image className="file-mark" unoptimized src={product.imageUrl} width={36} height={36} alt="" /> : <span className="file-mark">IMG</span>}<span><strong>{product.name} · {brl.format(product.priceCents / 100)}</strong><small>{product.available ? "Disponível" : "Indisponível"}</small></span><button type="button" aria-label={`Editar ${product.name}`} disabled={savingProduct || Boolean(deletingProductId)} onClick={() => editProduct(product)}>✎</button></div>)}
+          </div>
+        </section> : null}
+      </div>
+    );
+
+    const testPanel = (
+      <div className="setup-test-panel">
+        <div className="test-prompts"><span>Perguntas para começar</span>{testPrompts.map((prompt) => <button type="button" key={prompt} onClick={() => setTestInput(prompt)}>{prompt}</button>)}</div>
+        <div className="chat-card setup-chat-card">
+          <header><span className="avatar avatar-agent">{draft.name.slice(0, 1).toUpperCase() || "U"}</span><span><strong>{draft.name || "Seu agente"}</strong><small><StatusDot /> Pronto para testar</small></span></header>
+          <div className="chat-body" aria-live="polite">
+            <div className="day-label">Hoje</div>
+            {!messages.length ? <div className="chat-empty"><strong>Faça uma pergunta real.</strong><span>Use uma sugestão ou escreva como um cliente escreveria.</span></div> : null}
+            {messages.map((message, index) => <div className={`message message-${message.role}`} key={`${message.text}-${index}`}><p>{message.text}</p>{message.source ? <span className="message-meta">Consultou: {message.source}</span> : null}{message.handoff ? <span className="message-meta">Chamaria você para continuar</span> : null}</div>)}
+            {typing ? <div className="typing" aria-label={`${draft.name || "O agente"} está digitando`}><i /><i /><i /></div> : null}
+            {chatError ? <div className="chat-error" role="alert">{chatError}</div> : null}
+          </div>
+          <form className="chat-input" onSubmit={sendTest}>
+            <label className="sr-only" htmlFor="test-message">Mensagem de teste</label>
+            <input id="test-message" value={testInput} onChange={(event) => setTestInput(event.target.value)} placeholder={`Pergunte para ${draft.name || "seu agente"}…`} />
+            <button type="submit" disabled={!testInput.trim() || typing} aria-label="Enviar mensagem">→</button>
+          </form>
+        </div>
+        <div className="answer-explainer" aria-live="polite">
+          <span className="setup-kicker">O que guiou a resposta</span>
+          <div><span className="check">✓</span><p><strong>Jeito de conversar</strong><small>{draft.tone}</small></p></div>
+          <div><span className="check">{lastAssistant?.source ? "✓" : "○"}</span><p><strong>Informação consultada</strong><small>{lastAssistant?.source ?? "aparece depois da primeira pergunta"}</small></p></div>
+          <div><span className="check">{lastAssistant?.handoff ? "✓" : "○"}</span><p><strong>Quando você entra</strong><small>{lastAssistant?.handoff ? "esta conversa seria entregue a você" : "a Umi seguiria atendendo"}</small></p></div>
+        </div>
+        <p className="setup-media-note">Fotos e áudios ficam disponíveis depois de conectar o WhatsApp. Aqui, o ensaio é por texto.</p>
+      </div>
+    );
+
+    const whatsappConnection = (
+      <div className="activation-card">
+        <div className="activation-intro"><span className="setup-kicker">Seu agente já foi ensaiado</span><h2>Agora leve esse atendimento para o WhatsApp.</h2><p>Seu período gratuito só começa quando a conexão for concluída. A Umi nunca pede a senha do WhatsApp.</p></div>
+        <div className="whatsapp-connect-card" data-state={whatsappError ? "error" : whatsappState}>
+          <span className="whatsapp-mark" aria-hidden="true">{whatsappState === "connected" ? "✓" : "W"}</span>
+          <div className="whatsapp-connect-copy" role="status" aria-live="polite" aria-atomic="true"><strong>{whatsappStatus.title}</strong><p>{whatsappStatus.detail}</p></div>
+          {(whatsappState === "idle" || whatsappState === "error") && (pairingMode === "qr" || whatsappMethod === "embedded_signup") ? <button className="button button-primary" type="button" onClick={() => void connectWhatsapp()}>{whatsappState === "error" ? "Tentar novamente" : "Começar conexão"}</button> : <span className="whatsapp-state-badge"><i aria-hidden="true" />{(whatsappState === "idle" || whatsappState === "error") && pairingMode === "code" ? "Informe o número" : whatsappStatus.label}</span>}
+        </div>
+        {showWhatsappPairing && (whatsappMethod === "qr" || whatsappMethod === null) ? <div className="pair-method-toggle" aria-label="Como deseja conectar">
+          <button aria-pressed={pairingMode === "qr"} className={pairingMode === "qr" ? "active" : ""} type="button" onClick={() => { pairingRequestRef.current += 1; setRequestingCode(false); setPairingMode("qr"); setPairingCode(null); setWhatsappError(""); }}>Escanear no computador</button>
+          <button aria-pressed={pairingMode === "code"} className={pairingMode === "code" ? "active" : ""} type="button" onClick={() => { setPairingMode("code"); setWhatsappError(""); }}>Usar código no celular</button>
+        </div> : null}
+        {pairingMode === "qr" && whatsappMethod === "qr" && whatsappQr ? <div className="whatsapp-qr" aria-labelledby="whatsapp-qr-title"><h3 id="whatsapp-qr-title">Leia o código no WhatsApp</h3><img src={whatsappQr} alt="Código QR para conectar o WhatsApp" width="320" height="320" /* eslint-disable-line @next/next/no-img-element */ /><ol><li>Abra o WhatsApp no celular.</li><li>Acesse Aparelhos conectados.</li><li>Toque em Conectar um aparelho e leia o código.</li></ol>{(whatsappState === "qr" || whatsappState === "connecting") ? <p className="connect-waiting" aria-live="polite">Aguardando sua confirmação.</p> : null}</div> : null}
+        {pairingMode === "code" && showWhatsappPairing && (whatsappMethod === "qr" || whatsappMethod === null) ? <div className="whatsapp-pair-code" aria-labelledby="whatsapp-pair-title"><h3 id="whatsapp-pair-title">Receba um código no painel</h3><p className="muted">Informe o número e mostraremos oito dígitos para você digitar no WhatsApp.</p><label className="field"><span>Número do WhatsApp</span><input type="tel" inputMode="numeric" autoComplete="tel" placeholder="(11) 91234-5678" value={pairPhone} disabled={requestingCode} onChange={(event) => { pairingRequestRef.current += 1; setPairPhone(maskBrPhone(event.target.value)); setPairingCode(null); setWhatsappError(""); }} /></label>{pairingCode ? <div className="pairing-code-display" role="status"><span className="pairing-code-value">{pairingCode}</span><button className="button button-ghost" type="button" onClick={() => void navigator.clipboard?.writeText(pairingCode)}>Copiar código</button></div> : null}<ol className="pair-steps"><li>Abra o WhatsApp e entre em Aparelhos conectados.</li><li>Toque em <strong>Conectar um aparelho</strong>.</li><li>Escolha <strong>Conectar com número de telefone</strong> e digite o código.</li></ol><button className="button button-primary" type="button" disabled={requestingCode} onClick={() => void startAndPair()}>{requestingCode ? "Preparando…" : pairingCode ? "Gerar outro código" : "Mostrar meu código"}</button>{pairingCode && (whatsappState === "qr" || whatsappState === "connecting") ? <p className="connect-waiting" aria-live="polite">Aguardando você digitar o código no WhatsApp.</p> : null}</div> : null}
+        {whatsappError ? <p className="inline-error" role="alert">{whatsappError}</p> : null}
+        {showWhatsappPairing ? <div className="activation-notes"><span><strong>Use um número da empresa</strong><small>Você precisa ter acesso a ele durante a conexão.</small></span><span><strong>Continue no controle</strong><small>Você pode assumir qualquer conversa pelo painel.</small></span></div> : null}
+      </div>
+    );
+
+    if (mode === "onboarding") {
+      return (
+        <main className="setup-shell">
+          <Toaster />
+          <header className="setup-topbar">
+            <button className="brand-button" type="button" onClick={() => window.location.assign("/")}><Brand /></button>
+            <ol className="setup-progress" aria-label="Etapas da preparação">
+              {onboardingSteps.map((label, index) => <li key={label} className={index === step ? "current" : index < step ? "done" : ""}><button type="button" disabled={index > step} onClick={() => setStep(index)} aria-current={index === step ? "step" : undefined}><span>{index < step ? "✓" : index + 1}</span>{label}</button></li>)}
+            </ol>
+            <span className="setup-step-label">Etapa {step + 1} de {onboardingSteps.length}</span>
+          </header>
+          <div className="setup-progress-bar" role="progressbar" aria-label={`Etapa ${step + 1} de ${onboardingSteps.length}`} aria-valuemin={1} aria-valuemax={onboardingSteps.length} aria-valuenow={step + 1}><span style={{ width: progress }} /></div>
+          <section className={`setup-workspace ${step === 2 ? "setup-workspace-test" : ""}`}>
+            <div className="setup-stage">
+              {step === 0 ? <>
+                <div className="setup-stage-heading"><span className="setup-kicker">Comece do seu jeito</span><h1>Conte como você atende. A Umi organiza o resto.</h1><p>Escreva como explicaria seu negócio para uma pessoa nova da equipe.</p></div>
+                <div className="setup-brief-card">
+                  <label className="field"><span>Nome da empresa</span><input value={draft.company} maxLength={120} onChange={(event) => updateDraft("company", event.target.value)} placeholder="Ex.: Pronto Lar" /></label>
+                  <fieldset className="offering-choice"><legend>O que sua empresa oferece?</legend><div>{offeringOptions.map((option) => <label className={draft.offeringType === option.value ? "selected" : ""} key={option.value}><input type="radio" name="offering-type" value={option.value} checked={draft.offeringType === option.value} onChange={() => updateDraft("offeringType", option.value)} /><span><strong>{option.title}</strong><small>{option.description}</small></span></label>)}</div></fieldset>
+                  <label className="field"><span>Como vocês ajudam os clientes?</span><textarea rows={6} maxLength={6000} value={briefing} onChange={(event) => setBriefing(event.target.value)} placeholder="Ex.: Fazemos manutenção residencial em São Paulo. Atendemos de segunda a sexta e normalmente perguntamos o bairro e o tipo de reparo antes de passar o orçamento." /></label>
+                  <small className="field-help">Não inclua nomes, telefones ou dados de clientes.</small>
+                  <button className="button button-coral setup-generate-button" type="button" disabled={generatingDraft} onClick={() => void generateDraft()}>{generatingDraft ? "Montando sua primeira versão…" : identityReady ? "Criar uma nova versão" : "Criar minha primeira versão"} <span aria-hidden="true">→</span></button>
+                  {generationError ? <p className="inline-error" role="alert">{generationError} Você também pode preencher por conta própria abaixo.</p> : null}
+                </div>
+                {identityReady || manualSetup ? settingsFields : <button className="setup-manual-button" type="button" onClick={() => setManualSetup(true)}>Prefiro preencher por conta própria <span aria-hidden="true">→</span></button>}
+              </> : null}
+              {step === 1 ? <><div className="setup-stage-heading"><span className="setup-kicker">Ensine o essencial</span><h1>Dê referências para respostas confiáveis.</h1><p>Comece pequeno. Uma informação útil ou um produto real já mostra como a personalização funciona.</p></div>{knowledgeSection}</> : null}
+              {step === 2 ? <><div className="setup-stage-heading"><span className="setup-kicker">Hora do ensaio</span><h1>Faça uma pergunta que seus clientes fazem.</h1><p>Você verá a resposta e o que orientou a conversa antes de conectar qualquer número.</p></div>{testPanel}{onboardingCompleted ? <div className="setup-complete" role="status"><span aria-hidden="true">✓</span><div><strong>Seu agente passou pelo primeiro teste.</strong><p>A configuração está salva. Conecte o WhatsApp quando quiser começar o período gratuito.</p></div></div> : null}</> : null}
+              {agentError ? <p className="wizard-save-error" role="alert">{agentError}</p> : null}
+            </div>
+            {step < 2 ? conversationMirror : null}
+          </section>
+          <footer className="setup-footer" aria-label="Navegação das etapas">
+            <span>{step === 0 ? "Sua versão fica salva quando você continua." : step === 1 ? "Só seguimos quando o conteúdo estiver pronto." : "O painel é liberado após uma resposta válida."}</span>
+            <div>{step > 0 ? <button className="button button-secondary" type="button" disabled={savingAgent || savingProduct || uploading} onClick={() => setStep((current) => Math.max(0, current - 1))}>Voltar</button> : null}{step < 2 ? <button className="button button-primary" type="button" disabled={!canContinue || savingAgent || savingProduct || uploading} onClick={() => void continueOnboarding()}>{savingAgent ? "Salvando…" : "Continuar"} <span aria-hidden="true">→</span></button> : <button className="button button-primary" type="button" disabled={!onboardingCompleted} onClick={() => window.location.assign("/app")}>{onboardingCompleted ? "Abrir meu painel" : "Faça uma pergunta"} <span aria-hidden="true">→</span></button>}</div>
+          </footer>
+        </main>
+      );
+    }
+
+    if (step === 4) {
+      return <main className="app-shell"><Toaster />{appSidebar}<section className="dashboard-main activation-page"><header className="editor-header"><div><span className="eyebrow">Ativar atendimento</span><h1>Conectar WhatsApp</h1></div><button className="back-link" type="button" onClick={exitWizard}>← Voltar ao painel</button></header>{whatsappReady || activationReady ? whatsappConnection : <div className="activation-card activation-blocked"><span className="setup-kicker">Antes de conectar</span><h2>Complete as informações do atendimento.</h2><p>O tipo do seu negócio exige um material ou produto que não está mais disponível. Adicione outro antes de continuar.</p><button className="button button-primary" type="button" onClick={() => window.location.assign("/app/agente")}>Voltar para meu agente</button></div>}</section>{bottomNav}</main>;
+    }
+
+    return (
+      <main className="app-shell">
+        <Toaster />
+        {appSidebar}
+        <section className="dashboard-main agent-studio">
+          <header className="agent-studio-header">
+            <div><span className="eyebrow">Meu agente</span><h1>Seu atendimento, ensaiado antes de chegar ao WhatsApp.</h1><p>Ajuste o que seus clientes percebem: apresentação, informações e perguntas.</p></div>
+            <div className="agent-studio-actions"><span className="status-pill"><StatusDot tone={onboardingCompleted ? "green" : "coral"} />{onboardingCompleted ? "Testado" : "Em preparação"}</span><button className="button button-primary" type="button" disabled={savingAgent} onClick={() => void saveAgent()}>{savingAgent ? "Salvando…" : "Salvar alterações"}</button></div>
+          </header>
+          {!whatsappReady ? <div className={`agent-activation-strip ${activationReady ? "" : "needs-attention"}`}><span aria-hidden="true">{activationReady ? "W" : "!"}</span><div><strong>{activationReady ? "Pronto para levar ao WhatsApp" : "Complete as informações antes de conectar"}</strong><p>{activationReady ? "Seu período gratuito começa somente depois da conexão." : "Adicione novamente o material ou produto exigido pelo tipo do seu negócio."}</p></div><button className="button button-signal" type="button" disabled={!activationReady} onClick={() => window.location.assign("/app/configuracoes/whatsapp")}>{activationReady ? "Conectar WhatsApp" : "Conexão indisponível"}</button></div> : activationReady ? <div className="agent-activation-strip is-connected"><span aria-hidden="true">✓</span><div><strong>Atendimento conectado</strong><p>{whatsappDisplayPhone ? formatWhatsappPhone(whatsappDisplayPhone) : "Seu número está pronto para receber mensagens."}</p></div><button className="button button-secondary" type="button" onClick={() => window.location.assign("/app/configuracoes/whatsapp")}>Ver conexão</button></div> : <div className="agent-activation-strip needs-attention"><span aria-hidden="true">!</span><div><strong>Respostas automáticas pausadas</strong><p>Adicione novamente o material ou produto exigido pelo tipo do seu negócio.</p></div><button className="button button-signal" type="button" onClick={() => window.location.assign("/app/agente")}>Completar configuração</button></div>}
+          <div className="agent-studio-grid">
+            <div className="agent-studio-main">
+              <section className="agent-studio-section"><div className="agent-studio-section-heading"><span>Como se apresenta</span><h2>Identidade e jeito de conversar</h2><p>Essas escolhas aparecem em cada resposta.</p></div>{settingsFields}</section>
+              <section className="agent-studio-section"><div className="agent-studio-section-heading"><span>O que sabe</span><h2>Informações e produtos</h2><p>Mantenha aqui somente o que você confirma para seus clientes.</p></div>{knowledgeSection}</section>
+              {agentError ? <p className="wizard-save-error" role="alert">{agentError}</p> : null}
+            </div>
+            <aside className="agent-studio-side">{conversationMirror}<section className="agent-test-card"><div className="agent-studio-section-heading"><span>Conversa de prova</span><h2>Teste depois de cada ajuste</h2><p>Pergunte como um cliente perguntaria.</p></div>{testPanel}</section></aside>
+          </div>
         </section>
-        {inAppShell ? bottomNav : null}
+        {bottomNav}
       </main>
     );
   }

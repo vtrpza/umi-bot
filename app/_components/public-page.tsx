@@ -92,7 +92,7 @@ export function PublicPage({ page, children }: { page: PublicPageData; children?
 
         {page.faqs?.length ? <section className="faq-section public-faq"><div><span className="section-kicker">Dúvidas frequentes</span><h2>Respostas diretas</h2></div><div className="faq-list">{page.faqs.map((faq) => <details key={faq.question}><summary>{faq.question}</summary><p>{faq.answer}</p></details>)}</div></section> : null}
 
-        {!page.legal ? <section className="public-cta"><span className="section-kicker">Comece grátis</span><h2>{page.cta ?? "Crie seu chatbot e teste com uma pergunta real."}</h2><Link className="button button-coral button-large" href="/login">Criar meu chatbot →</Link><p>Até 14 dias ou 100 respostas de IA, o que acontecer primeiro. Sem cartão.</p></section> : null}
+        {!page.legal ? <section className="public-cta"><span className="section-kicker">Comece grátis</span><h2>{page.cta ?? "Crie seu chatbot e teste com uma pergunta real."}</h2><Link className="button button-coral button-large" href="/login">Criar meu chatbot →</Link><p>Depois de conectar o WhatsApp: até 14 dias ou 100 respostas automáticas, o que acontecer primeiro. Sem cartão.</p></section> : null}
       </article>
 
       <footer className="site-footer public-footer"><Link className="brand-button" href="/"><Brand /></Link><div className="footer-links"><Link href="/catalogo-whatsapp">Catálogo</Link><Link href="/precos">Preços</Link><Link href="/privacidade">Privacidade</Link><Link href="/termos">Termos</Link><Link href="/dpa">DPA</Link><Link href="/suporte">Suporte</Link></div><span>© 2026 Umi</span></footer>

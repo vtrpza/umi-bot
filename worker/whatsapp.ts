@@ -111,8 +111,11 @@ export async function requestBaileysPairingCode(env: Env, connectionId: string, 
   );
 }
 
-export async function destroyBaileysSession(env: Env, connectionId: string): Promise<void> {
-  await bridgeJson(env, `/sessions/${encodeURIComponent(connectionId)}`, { method: "DELETE" });
+export async function destroyBaileysSession(env: Env, connectionId: string, notify = true): Promise<void> {
+  await bridgeJson(env, `/sessions/${encodeURIComponent(connectionId)}`, {
+    method: "DELETE",
+    headers: notify ? undefined : { "x-umi-suppress-event": "1" },
+  });
 }
 
 export async function sendWhatsAppTextTransport(input: {

@@ -66,6 +66,27 @@ const TRIAL_MS = 14 * DAY_MS;
 const GRACE_MS = 3 * DAY_MS;
 const PROCESSING_LEASE_MS = 2 * 60 * 1_000;
 const PROVIDER_ID = /^[A-Za-z0-9_&-]{5,200}$/;
+const CURRENT_CONNECTION_AGENT_READY_SQL = `EXISTS (
+  SELECT 1 FROM bots b
+  WHERE b.workspace_id = whatsapp_connections.workspace_id
+    AND b.onboarded_at IS NOT NULL
+    AND trim(b.name) <> '' AND trim(b.company_name) <> '' AND trim(b.business_description) <> ''
+    AND (
+      (b.offering_type = 'services' AND EXISTS (
+        SELECT 1 FROM knowledge_files k
+        WHERE k.workspace_id = b.workspace_id AND k.bot_id = b.id AND k.status = 'ready'
+      ))
+      OR (b.offering_type = 'products' AND EXISTS (
+        SELECT 1 FROM products p WHERE p.workspace_id = b.workspace_id
+      ))
+      OR (b.offering_type = 'both' AND EXISTS (
+        SELECT 1 FROM knowledge_files k
+        WHERE k.workspace_id = b.workspace_id AND k.bot_id = b.id AND k.status = 'ready'
+      ) AND EXISTS (
+        SELECT 1 FROM products p WHERE p.workspace_id = b.workspace_id
+      ))
+    )
+)`;
 const INTEGRATION_KINDS = new Set<IntegrationEvent["kind"]>([
   "meta.message.received",
   "meta.status.updated",
@@ -96,6 +117,7 @@ type ConnectionRow = {
   display_phone: string;
   provider: WhatsAppProvider;
   status: string;
+  connected_at?: number | null;
 };
 
 type BillingRow = {
@@ -313,23 +335,44 @@ async function privateWorkspace(
 
 async function assertAgentReady(db: Database, workspaceId: string): Promise<void> {
   const agent = await db.prepare(
-    `SELECT company_name, business_description,
+    `SELECT name, company_name, business_description, offering_type, onboarded_at,
        (SELECT count(*) FROM knowledge_files k
-        WHERE k.workspace_id = b.workspace_id AND k.bot_id = b.id AND k.status = 'ready') AS ready_files,
+         WHERE k.workspace_id = b.workspace_id AND k.bot_id = b.id AND k.status = 'ready') AS ready_files,
        (SELECT count(*) FROM products p WHERE p.workspace_id = b.workspace_id) AS products
      FROM bots b WHERE b.workspace_id = ?1 LIMIT 1`,
   ).bind(workspaceId).first<{
+    name: string;
     company_name: string;
     business_description: string;
+    offering_type: "services" | "products" | "both" | null;
+    onboarded_at: number | null;
     ready_files: number;
     products: number;
   }>();
-  if (!agent?.company_name.trim() || !agent.business_description.trim()
-    || (agent.ready_files < 1 && agent.products < 1)) {
+  if (
+    !agent?.onboarded_at || !agent.name.trim() || !agent.company_name.trim()
+    || !agent.business_description.trim() || !agent.offering_type
+  ) {
     throw new RouterError(
       409,
       "AGENT_NOT_READY",
-      "Conclua os dados do negócio e adicione um arquivo ou produto antes de conectar o WhatsApp.",
+      "Conclua a configuração e faça um teste do agente antes de conectar o WhatsApp.",
+    );
+  }
+  const ready = agent.offering_type === "services"
+    ? agent.ready_files > 0
+    : agent.offering_type === "products"
+      ? agent.products > 0
+      : agent.ready_files > 0 && agent.products > 0;
+  if (!ready) {
+    throw new RouterError(
+      409,
+      "AGENT_NOT_READY",
+      agent.offering_type === "services"
+        ? "Adicione ao menos um material pronto antes de conectar o WhatsApp."
+        : agent.offering_type === "products"
+          ? "Adicione ao menos um produto antes de conectar o WhatsApp."
+          : "Adicione ao menos um material pronto e um produto antes de conectar o WhatsApp.",
     );
   }
 }
@@ -887,7 +930,8 @@ async function completeMetaConnection(request: Request, env: Env): Promise<Respo
         `UPDATE whatsapp_connections
          SET display_phone = ?1, status = 'connected', connected_at = ?2, updated_at = ?2
          WHERE id = ?3 AND workspace_id = ?4 AND waba_id = ?5
-           AND phone_number_id = ?6 AND status = 'pending'`,
+            AND phone_number_id = ?6 AND status = 'pending'
+            AND ${CURRENT_CONNECTION_AGENT_READY_SQL}`,
       ).bind(phone, now, reservationId, workspace.id, completed.wabaId, completed.phoneNumberId),
       db.prepare(
         `UPDATE usage_monthly SET test_replies = 0, updated_at = ?1
@@ -1111,6 +1155,14 @@ async function whatsappConnectionStatus(request: Request, env: Env): Promise<Res
   }>();
   if (!connection || connection.status === "disconnected") {
     return json({ method: newConnectionProvider(env) === "meta" ? "embedded_signup" : "qr", status: "disconnected", connected: false });
+  }
+  if (connection.status === "failed") {
+    return json({
+      method: connection.provider === "meta" ? "embedded_signup" : "qr",
+      status: "failed",
+      connected: false,
+      error: "Não foi possível concluir a conexão. Tente novamente.",
+    });
   }
   if (connection.provider === "meta") {
     if (!metaEnabled(env)) return json({ method: "qr", status: "disconnected", connected: false });
@@ -1562,11 +1614,12 @@ async function bridgePayload(request: Request): Promise<{ value: Record<string, 
 
 async function activateBaileysConnection(
   db: Database,
+  env: Env,
   connection: ConnectionRow,
   displayPhone: string,
   occurredAt: number,
   eventKey: string,
-): Promise<void> {
+): Promise<boolean> {
   const now = Date.now();
   const latestGuard = (entity: number, time: number, key: number) => `NOT EXISTS (
     SELECT 1 FROM webhook_events
@@ -1574,6 +1627,103 @@ async function activateBaileysConnection(
       AND kind LIKE 'baileys.connection.updated:%'
       AND (received_at > ?${time} OR (received_at = ?${time} AND event_id > ?${key}))
   )`;
+  const restoreEstablishedConnection = async (): Promise<true> => {
+    const restored = await db.prepare(
+      `UPDATE whatsapp_connections SET display_phone = ?1, status = 'connected', updated_at = ?2
+       WHERE id = ?3 AND provider = 'baileys' AND connected_at IS NOT NULL
+         AND status IN ('pending', 'connected') AND ${latestGuard(3, 4, 5)}`,
+    ).bind(displayPhone, now, connection.id, occurredAt, eventKey).run();
+    if (restored.meta.changes !== 1) throw new Error("baileys_connection_state_changed");
+    await recordAudit(
+      db,
+      connection.workspace_id,
+      "baileys.reconnect.automation_paused",
+      {},
+      null,
+      `baileys-reconnect-paused:${eventKey}`,
+    );
+    return true;
+  };
+  const rejectActivation = async (error: RouterError): Promise<false> => {
+    await db.batch([
+      db.prepare(
+        `UPDATE whatsapp_connections SET status = 'failed', updated_at = ?1
+         WHERE id = ?2 AND provider = 'baileys' AND status IN ('pending', 'connected', 'failed')
+           AND ${latestGuard(2, 3, 4)}`,
+      ).bind(now, connection.id, occurredAt, eventKey),
+      db.prepare(
+        `UPDATE bots SET status = 'paused', updated_at = max(?1, updated_at + 1)
+         WHERE workspace_id = ?2
+           AND EXISTS (SELECT 1 FROM whatsapp_connections WHERE id = ?3 AND status = 'failed')`,
+      ).bind(now, connection.workspace_id, connection.id),
+      db.prepare(
+        `INSERT OR IGNORE INTO audit_events (id, workspace_id, kind, metadata)
+         VALUES (?1, ?2, 'baileys.connect.rejected', ?3)`,
+      ).bind(
+        `baileys-readiness:${eventKey}`,
+        connection.workspace_id,
+        JSON.stringify({ code: error.code }),
+      ),
+    ]);
+    let cleanupFailure: unknown = null;
+    try {
+      await destroyBaileysSession(env, connection.id, false);
+    } catch (cleanupError) {
+      if (!(cleanupError instanceof WhatsAppTransportError && cleanupError.status === 404)) {
+        cleanupFailure = cleanupError;
+        console.error(JSON.stringify({
+          event: "baileys_rejected_session_cleanup_failed",
+          name: cleanupError instanceof Error ? cleanupError.name : "unknown",
+        }));
+      }
+    }
+    try {
+      await deleteBaileysAuthState(env, connection.id);
+    } catch (cleanupError) {
+      cleanupFailure ??= cleanupError;
+      console.error(JSON.stringify({
+        event: "baileys_rejected_auth_cleanup_failed",
+        name: cleanupError instanceof Error ? cleanupError.name : "unknown",
+      }));
+    }
+    if (cleanupFailure) {
+      await db.prepare(
+        `UPDATE webhook_events SET status = 'failed', kind = 'baileys.connection.updated:cleanup',
+         error_code = 'BAILEYS_CLEANUP_REQUIRED', updated_at = ?1
+         WHERE provider = 'baileys' AND event_id = ?2 AND workspace_id = ?3`,
+      ).bind(now, eventKey, connection.workspace_id).run();
+      try {
+        await enqueueEvents(db, eventQueue(env), [{
+          provider: "baileys",
+          eventKey,
+          workspaceId: connection.workspace_id,
+          kind: "baileys.connection.updated",
+          entityId: connection.id,
+          receivedAt: new Date(occurredAt).toISOString(),
+        }]);
+      } catch {
+        // The failed webhook remains eligible for the scheduled recovery pass.
+      }
+      throw cleanupFailure;
+    }
+    await db.prepare(
+      `UPDATE webhook_events SET status = 'processed', error_code = 'AGENT_NOT_READY',
+       processed_at = ?1, updated_at = ?1
+       WHERE provider = 'baileys' AND event_id = ?2 AND workspace_id = ?3`,
+    ).bind(now, eventKey, connection.workspace_id).run();
+    console.warn(JSON.stringify({ event: "baileys_activation_rejected", code: error.code }));
+    return false;
+  };
+  if (connection.status === "failed" && connection.connected_at == null) {
+    return rejectActivation(new RouterError(409, "AGENT_NOT_READY", "A configuração do agente não está pronta."));
+  }
+  try {
+    await assertAgentReady(db, connection.workspace_id);
+  } catch (error) {
+    if (!(error instanceof RouterError) || error.code !== "AGENT_NOT_READY") throw error;
+    if (connection.connected_at != null) return restoreEstablishedConnection();
+    return rejectActivation(error);
+  }
   const [updated] = await db.batch([
     db.prepare(
       `UPDATE whatsapp_connections SET display_phone = ?1, status = 'connected',
@@ -1586,7 +1736,8 @@ async function activateBaileysConnection(
              AND kind LIKE 'baileys.connection.updated:%'
              AND (received_at < ?4 OR (received_at = ?4 AND event_id < ?5))
          ))
-       ) AND ${latestGuard(3, 4, 5)}`,
+        ) AND ${latestGuard(3, 4, 5)}
+          AND ${CURRENT_CONNECTION_AGENT_READY_SQL}`,
     ).bind(displayPhone, now, connection.id, occurredAt, eventKey),
     db.prepare(
       `UPDATE usage_monthly SET test_replies = 0, updated_at = ?1
@@ -1608,7 +1759,16 @@ async function activateBaileysConnection(
        AND ${latestGuard(3, 4, 5)}`,
     ).bind(now, connection.workspace_id, connection.id, occurredAt, eventKey),
   ]);
-  if (!updated.meta.changes) throw new Error("baileys_connection_state_changed");
+  if (!updated.meta.changes) {
+    try {
+      await assertAgentReady(db, connection.workspace_id);
+    } catch (error) {
+      if (!(error instanceof RouterError) || error.code !== "AGENT_NOT_READY") throw error;
+      if (connection.connected_at != null) return restoreEstablishedConnection();
+      return rejectActivation(error);
+    }
+    throw new Error("baileys_connection_state_changed");
+  }
   await recordAudit(
     db,
     connection.workspace_id,
@@ -1617,6 +1777,7 @@ async function activateBaileysConnection(
     null,
     `baileys-connected:${connection.id}`,
   );
+  return true;
 }
 
 function bridgeConnection(value: Record<string, unknown>): string | null {
@@ -1647,7 +1808,7 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
       throw new IntegrationInputError("INVALID_BAILEYS_EVENT", "O evento interno é inválido.");
     }
     const connection = await db.prepare(
-      `SELECT id, workspace_id, waba_id, phone_number_id, display_phone, provider, status
+      `SELECT id, workspace_id, waba_id, phone_number_id, display_phone, provider, status, connected_at
        FROM whatsapp_connections WHERE id = ?1 AND provider = 'baileys' LIMIT 1`,
     ).bind(connectionId).first<ConnectionRow>();
     if (!connection) return fail(404, "WHATSAPP_CONNECTION_NOT_FOUND", "A conexão não existe.");
@@ -1785,8 +1946,19 @@ export async function handleBaileysInternalRequest(request: Request, env: Env): 
           || (latest.received_at === occurredAtMs && latest.event_id > event.eventKey)
         ));
       }
-      if (!staleConnectionEvent && status === "connected") {
-        await activateBaileysConnection(db, connection, displayPhone, occurredAtMs, event.eventKey);
+      if (
+        !staleConnectionEvent && status === "connected"
+        && (persistedConnectionState === "received" || persistedConnectionState === "failed")
+      ) {
+        const activated = await activateBaileysConnection(
+          db,
+          env,
+          connection,
+          displayPhone,
+          occurredAtMs,
+          event.eventKey,
+        );
+        if (!activated) persistedConnectionState = "processed";
       }
       if (!staleConnectionEvent && (status === "pending" || status === "reconnecting")) {
         await db.prepare(
@@ -2978,6 +3150,14 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
     await releaseAiReply(db, event.workspaceId!, event.entityId);
     return;
   }
+  try {
+    await assertAgentReady(db, event.workspaceId!);
+  } catch (error) {
+    if (!(error instanceof RouterError) || error.code !== "AGENT_NOT_READY") throw error;
+    await releaseAiReply(db, event.workspaceId!, event.entityId);
+    await automaticHandoff(db, event.workspaceId!, row.conversation_id, "agent_not_ready", event.entityId);
+    return;
+  }
   if (row.message_type !== "text") {
     const routed = routeInboundMessage({ messageType: row.message_type, text: row.body }, row.mode);
     if (routed.action === "handoff") {
@@ -3241,6 +3421,15 @@ async function handoffFailedInbound(db: Database, event: IntegrationEvent, attem
   if (row) await automaticHandoff(db, event.workspaceId!, row, "integration_failed", event.entityId);
 }
 
+async function cleanupRejectedBaileysConnection(env: Env, connectionId: string): Promise<void> {
+  try {
+    await destroyBaileysSession(env, connectionId, false);
+  } catch (error) {
+    if (!(error instanceof WhatsAppTransportError && error.status === 404)) throw error;
+  }
+  await deleteBaileysAuthState(env, connectionId);
+}
+
 /** Consumes at-least-once integration events with a D1 claim/lease. */
 export async function processIntegrationBatch(batch: MessageBatch<unknown>, env: Env): Promise<void> {
   const db = database(env);
@@ -3266,6 +3455,9 @@ export async function processIntegrationBatch(batch: MessageBatch<unknown>, env:
     try {
       if (event.kind.endsWith(".message.received")) await processWhatsAppInbound(db, env, event);
       else if (event.kind.endsWith(".status.updated")) await processWhatsAppStatus(db, event, claim.storedKind);
+      else if (event.kind === "baileys.connection.updated" && claim.storedKind.endsWith(":cleanup")) {
+        await cleanupRejectedBaileysConnection(env, event.entityId);
+      }
       else if (event.provider === "asaas") await processAsaasEntitlement(db, env, event, claim.storedKind);
       await markWebhookProcessed(db, event);
       const liveResources: RealtimeResource[] = event.kind.endsWith(".status.updated")

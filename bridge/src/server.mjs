@@ -530,12 +530,28 @@ async function startSessionOnce(id, fresh = false) {
   }
 }
 
-async function stopSession(entry) {
-  if (entry.stopPromise) return entry.stopPromise;
-  entry.stopping = true;
-  const pending = stopSessionOnce(entry);
-  entry.stopPromise = pending;
-  return pending;
+async function stopSession(entry, notify = true) {
+  if (!entry.stopPromise) {
+    entry.stopping = true;
+    entry.stopPromise = stopSessionOnce(entry);
+  }
+  try {
+    await entry.stopPromise;
+  } catch (error) {
+    entry.stopPromise = null;
+    entry.stopping = false;
+    throw error;
+  }
+  if (notify && !entry.stopNotified) {
+    entry.stopNotified = true;
+    void postSessionEvent(entry, {
+      type: "connection",
+      connectionId: entry.id,
+      status: "logged_out",
+    }).catch((error) => {
+      console.error(JSON.stringify({ event: "baileys_logout_event_failed", name: error?.name || "unknown" }));
+    });
+  }
 }
 
 async function stopSessionOnce(entry) {
@@ -558,7 +574,6 @@ async function stopSessionOnce(entry) {
     throw error;
   }
   sessions.delete(entry.id);
-  await postSessionEvent(entry, { type: "connection", connectionId: entry.id, status: "logged_out" });
 }
 
 async function requestBody(request) {
@@ -690,7 +705,7 @@ async function route(request) {
   }
   if (!action && request.method === "GET") return Response.json(publicState(entry));
   if (!action && request.method === "DELETE") {
-    await stopSession(entry);
+    await stopSession(entry, request.headers.get("x-umi-suppress-event") !== "1");
     return Response.json({ disconnected: true });
   }
   if (action === "messages" && request.method === "POST") {

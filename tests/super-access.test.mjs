@@ -66,6 +66,8 @@ async function migratedDatabase() {
     "0008_cloudy_captain_universe.sql",
     "0009_abnormal_scarlet_witch.sql",
     "0010_rainy_cannonball.sql",
+    "0011_conversation_control.sql",
+    "0012_milky_synch.sql",
   ]) {
     const migration = await readFile(new URL(`../drizzle/${name}`, import.meta.url), "utf8");
     sqlite.exec(migration.replaceAll("--> statement-breakpoint", ""));
@@ -143,9 +145,18 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
        ('workspace-normal', 'user-normal', 'Cliente normal', 'active', 'trial')`,
     ).run();
     sqlite.prepare(
-      `INSERT INTO bots (id, workspace_id, name, status) VALUES
-       ('bot-super', 'workspace-super', 'Umi Super', 'active'),
-       ('bot-normal', 'workspace-normal', 'Umi Normal', 'active')`,
+      `INSERT INTO bots
+         (id, workspace_id, name, company_name, business_description, offering_type, status)
+       VALUES
+         ('bot-super', 'workspace-super', 'Umi Super', 'Operação Umi', 'Atendimento de serviços', 'services', 'active'),
+         ('bot-normal', 'workspace-normal', 'Umi Normal', 'Cliente normal', 'Venda de produtos', 'products', 'active')`,
+    ).run();
+    sqlite.prepare(
+      `INSERT INTO knowledge_files
+         (id, workspace_id, bot_id, openai_file_id, name, media_type, bytes, status)
+       VALUES
+         ('knowledge-super', 'workspace-super', 'bot-super', 'file-super-ready',
+          'servicos.txt', 'text/plain', 10, 'ready')`,
     ).run();
     sqlite.prepare(
       `INSERT INTO usage_monthly
@@ -157,6 +168,13 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
 
     const worker = await builtWorker();
     const environment = env(d1);
+    const rateLimitKeys = [];
+    environment.AGENT_RATE_LIMITER = {
+      limit: async ({ key }) => {
+        rateLimitKeys.push(key);
+        return { success: true };
+      },
+    };
     const superCookie = await sessionCookie("token-super");
     const normalCookie = await sessionCookie("token-normal");
 
@@ -193,6 +211,7 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
     assert.equal(normalPayload.user.isSuper, false);
     assert.deepEqual(normalPayload.access, { tier: "customer", unlimited: false });
     assert.equal(normalPayload.usage.limits.aiReplies, 100);
+    assert.equal(normalPayload.agent.offeringType, "products");
 
     const overview = await request(worker, environment, "/api/admin/overview", superCookie);
     assert.equal(overview.status, 200);
@@ -206,6 +225,25 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
     assert.equal(JSON.stringify(overviewPayload).includes("display_phone"), false);
     assert.equal(JSON.stringify(overviewPayload).includes("access_token"), false);
 
+    const notReady = await request(worker, environment, "/api/agent/test", normalCookie, {
+      method: "POST",
+      headers: { origin: "http://localhost", "content-type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", text: "Olá" }] }),
+    });
+    assert.equal(notReady.status, 409);
+    assert.equal((await notReady.json()).code, "AGENT_NOT_READY");
+    sqlite.prepare(
+      `INSERT INTO products
+         (id, workspace_id, name, price_cents, image_key, image_media_type)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "product-normal",
+      "workspace-normal",
+      "Produto",
+      100,
+      "workspace/workspace-normal/products/product.jpg",
+      "image/jpeg",
+    );
     const normalTest = await request(worker, environment, "/api/agent/test", normalCookie, {
       method: "POST",
       headers: { origin: "http://localhost", "content-type": "application/json" },
@@ -215,9 +253,35 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
     assert.equal((await normalTest.json()).code, "TEST_QUOTA");
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (input) => {
-      if (String(input).endsWith("/moderations")) return Response.json({ results: [{ flagged: false }] });
+    let rejectNextBriefing = false;
+    let concurrentTestGate = null;
+    let releaseConcurrentTests = () => {};
+    let concurrentTestWaiters = 0;
+    globalThis.fetch = async (input, init = {}) => {
+      if (String(input).endsWith("/moderations")) {
+        const flagged = rejectNextBriefing;
+        rejectNextBriefing = false;
+        return Response.json({ results: [{ flagged }] });
+      }
       if (String(input).endsWith("/responses")) {
+        const body = JSON.parse(String(init.body));
+        if (body.text?.format?.name === "umi_agent_draft") {
+          return Response.json({
+            output_text: JSON.stringify({
+              name: "Clara",
+              businessDescription: "Atendimento de manutenção residencial.",
+              tone: "Acolhedor e objetivo",
+              instructions: "Encaminhe para uma pessoa quando faltar informação.",
+              qualificationQuestions: ["Qual serviço você precisa?"],
+            }),
+            usage: { input_tokens: 40, output_tokens: 10 },
+          });
+        }
+        if (concurrentTestGate) {
+          concurrentTestWaiters += 1;
+          if (concurrentTestWaiters === 2) releaseConcurrentTests();
+          await concurrentTestGate;
+        }
         return Response.json({
           output_text: JSON.stringify({
             action: "reply",
@@ -235,19 +299,168 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
       throw new Error(`unexpected request: ${String(input)}`);
     };
     try {
-      const superTest = await request(worker, environment, "/api/agent/test", superCookie, {
+      const generation = await request(worker, environment, "/api/agent/generate", superCookie, {
         method: "POST",
         headers: { origin: "http://localhost", "content-type": "application/json" },
-        body: JSON.stringify({ messages: [{ role: "user", text: "Olá" }] }),
+        body: JSON.stringify({
+          companyName: "Operação Umi",
+          offeringType: "services",
+          briefing: "Atendimento de manutenção residencial.",
+        }),
       });
-      assert.equal(superTest.status, 200);
+      assert.equal(generation.status, 200);
+      const generated = await generation.json();
+      assert.equal(generated.agent.name, "Clara");
+      assert.equal(generated.agent.offeringType, "services");
+      assert.equal(generated.agent.status, "draft");
+      assert.equal(generated.agent.onboarded, false);
+      const generationUsage = sqlite.prepare(
+        `SELECT ai_replies, test_replies, input_tokens, output_tokens, cost_micros_usd
+         FROM usage_monthly WHERE workspace_id = ? AND month = ?`,
+      ).get("workspace-super", month);
+      assert.deepEqual({ ...generationUsage }, {
+        ai_replies: 120,
+        test_replies: 30,
+        input_tokens: 40,
+        output_tokens: 10,
+        cost_micros_usd: 1_250_100,
+      });
+
+      rejectNextBriefing = true;
+      const rejectedGeneration = await request(worker, environment, "/api/agent/generate", superCookie, {
+        method: "POST",
+        headers: { origin: "http://localhost", "content-type": "application/json" },
+        body: JSON.stringify({
+          companyName: "Operação Umi",
+          offeringType: "services",
+          briefing: "Tentativa recusada.",
+        }),
+      });
+      assert.equal(rejectedGeneration.status, 400);
+      assert.equal((await rejectedGeneration.json()).code, "INVALID_BRIEFING");
+      assert.equal(sqlite.prepare(
+        `SELECT count(*) AS count FROM audit_events
+         WHERE workspace_id = ? AND kind IN ('agent.generate.reserved', 'agent.generate.completed')`,
+      ).get("workspace-super").count, 1);
+      sqlite.prepare(
+        `INSERT INTO audit_events (id, workspace_id, actor_user_id, kind, metadata, created_at)
+         VALUES (?, ?, ?, 'agent.generate.reserved', '{}', ?)`,
+      ).run("stale-generation", "workspace-super", "user-super", Date.now() - 10 * 60_000);
+
+      const concurrentGenerations = await Promise.all([2, 3, 4].map((attempt) =>
+        request(worker, environment, "/api/agent/generate", superCookie, {
+          method: "POST",
+          headers: { origin: "http://localhost", "content-type": "application/json" },
+          body: JSON.stringify({
+            companyName: "Operação Umi",
+            offeringType: "services",
+            briefing: `Atendimento de manutenção residencial, versão ${attempt}.`,
+          }),
+        })
+      ));
+      assert.deepEqual(concurrentGenerations.map((response) => response.status).sort(), [200, 200, 429]);
+      const quotaResponse = concurrentGenerations.find((response) => response.status === 429);
+      assert.ok(quotaResponse);
+      const quotaPayload = await quotaResponse.json();
+      assert.deepEqual(quotaPayload, {
+        error: "Você já criou três versões. Faça um teste do agente para continuar.",
+        code: "AGENT_GENERATION_LIMIT",
+      });
+      assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE id = ?").get("stale-generation").count, 1);
+      sqlite.prepare("DELETE FROM audit_events WHERE id = ?").run("stale-generation");
+      const generationAudits = sqlite.prepare(
+        `SELECT kind, metadata FROM audit_events
+         WHERE workspace_id = ? AND kind IN ('agent.generate.reserved', 'agent.generate.completed')
+         ORDER BY created_at, id`,
+      ).all("workspace-super");
+      assert.equal(generationAudits.length, 3);
+      assert.ok(generationAudits.every((row) => row.kind === "agent.generate.completed"));
+      for (const row of generationAudits) {
+        assert.deepEqual(JSON.parse(row.metadata), { status: "completed" });
+      }
+
+      const statusPatch = await request(worker, environment, "/api/agent", superCookie, {
+        method: "PATCH",
+        headers: { origin: "http://localhost", "content-type": "application/json" },
+        body: JSON.stringify({ status: "active" }),
+      });
+      assert.equal(statusPatch.status, 400);
+      assert.equal(sqlite.prepare("SELECT status FROM bots WHERE id = ?").get("bot-super").status, "draft");
+
+      concurrentTestGate = new Promise((resolve) => { releaseConcurrentTests = resolve; });
+      const concurrentTests = await Promise.all(["Olá", "Olá de novo"].map((text) =>
+        request(worker, environment, "/api/agent/test", superCookie, {
+          method: "POST",
+          headers: { origin: "http://localhost", "content-type": "application/json" },
+          body: JSON.stringify({ messages: [{ role: "user", text }] }),
+        })
+      ));
+      concurrentTestGate = null;
+      assert.deepEqual(concurrentTests.map((response) => response.status).sort(), [200, 409]);
+      const superTest = concurrentTests.find((response) => response.status === 200);
+      const staleTest = concurrentTests.find((response) => response.status === 409);
+      assert.ok(superTest && staleTest);
+      assert.equal((await superTest.json()).onboardingCompleted, true);
+      assert.equal((await staleTest.json()).code, "AGENT_CHANGED_DURING_TEST");
       const updatedUsage = sqlite.prepare(
         "SELECT test_replies, input_tokens, output_tokens, cost_micros_usd FROM usage_monthly WHERE workspace_id = ? AND month = ?",
       ).get("workspace-super", month);
-      assert.equal(updatedUsage.test_replies, 31);
-      assert.equal(updatedUsage.input_tokens, 25);
-      assert.equal(updatedUsage.output_tokens, 8);
-      assert.ok(updatedUsage.cost_micros_usd > 1250000);
+      assert.equal(updatedUsage.test_replies, 32);
+      assert.equal(updatedUsage.input_tokens, 170);
+      assert.equal(updatedUsage.output_tokens, 46);
+      assert.equal(updatedUsage.cost_micros_usd, 1_250_446);
+      const completed = sqlite.prepare(
+        `SELECT b.onboarded_at, b.status, w.status AS workspace_status,
+                w.trial_starts_at, w.trial_ends_at
+         FROM bots b JOIN workspaces w ON w.id = b.workspace_id WHERE b.id = ?`,
+      ).get("bot-super");
+      assert.ok(completed.onboarded_at > 0);
+      assert.equal(completed.status, "draft");
+      assert.equal(completed.workspace_status, "suspended");
+      assert.equal(completed.trial_starts_at, null);
+      assert.equal(completed.trial_ends_at, null);
+      assert.equal(sqlite.prepare(
+        "SELECT count(*) AS count FROM audit_events WHERE workspace_id = ? AND kind = 'agent.test.completed'",
+      ).get("workspace-super").count, 1);
+
+      const manualPatch = await request(worker, environment, "/api/agent", superCookie, {
+        method: "PATCH",
+        headers: { origin: "http://localhost", "content-type": "application/json" },
+        body: JSON.stringify({ offeringType: "both" }),
+      });
+      assert.equal(manualPatch.status, 200);
+      assert.equal((await manualPatch.json()).agent.offeringType, "both");
+      const blockedGeneration = await request(worker, environment, "/api/agent/generate", superCookie, {
+        method: "POST",
+        headers: { origin: "http://localhost", "content-type": "application/json" },
+        body: JSON.stringify({
+          companyName: "Operação Umi",
+          offeringType: "both",
+          briefing: "Nova versão depois do primeiro teste.",
+        }),
+      });
+      assert.equal(blockedGeneration.status, 409);
+      assert.equal((await blockedGeneration.json()).code, "AGENT_ALREADY_TESTED");
+      sqlite.prepare("UPDATE bots SET onboarded_at = 123 WHERE id = ?").run("bot-super");
+      const repeatedTest = await request(worker, environment, "/api/agent/test", superCookie, {
+        method: "POST",
+        headers: { origin: "http://localhost", "content-type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", text: "Olá novamente" }] }),
+      });
+      assert.equal(repeatedTest.status, 200);
+      assert.equal((await repeatedTest.json()).onboardingCompleted, true);
+      assert.equal(sqlite.prepare("SELECT onboarded_at FROM bots WHERE id = ?").get("bot-super").onboarded_at, 123);
+      assert.deepEqual(rateLimitKeys, [
+        "workspace-normal",
+        "agent-generate:workspace-super",
+        "agent-generate:workspace-super",
+        "agent-generate:workspace-super",
+        "agent-generate:workspace-super",
+        "agent-generate:workspace-super",
+        "workspace-super",
+        "workspace-super",
+        "workspace-super",
+      ]);
     } finally {
       globalThis.fetch = originalFetch;
     }

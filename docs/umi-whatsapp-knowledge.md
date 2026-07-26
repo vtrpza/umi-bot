@@ -99,7 +99,7 @@ Sim. O agente consulta os materiais enviados pela empresa antes de responder fat
 
 ### Posso testar antes de conectar o WhatsApp?
 
-Sim. O onboarding inclui uma conversa de teste. O período gratuito de 14 dias ou 100 respostas começa apenas depois da conexão bem-sucedida do WhatsApp.
+Sim. O onboarding termina depois da primeira conversa de teste. A conexão do WhatsApp acontece separadamente, e o período gratuito de 14 dias ou 100 respostas começa apenas quando ela for concluída.
 
 ### Como conecto o WhatsApp?
 

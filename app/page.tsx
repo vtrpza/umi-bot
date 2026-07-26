@@ -201,7 +201,7 @@ export default function Home() {
               <Link href="/login" className={styles.primaryCta}>Criar meu chatbot <Arrow /></Link>
               <a href="#como-funciona" className={styles.heroLink}>Ver como funciona <span aria-hidden="true">↓</span></a>
             </div>
-            <p className={styles.trialLine}><strong>Teste por até 14 dias ou 100 respostas de IA.</strong> Sem cartão.</p>
+            <p className={styles.trialLine}><strong>Depois de conectar: até 14 dias ou 100 respostas automáticas.</strong> Sem cartão.</p>
           </div>
           <Conversation />
         </div>

@@ -10,8 +10,8 @@ const pages: Record<string, PublicPageData> = {
     title: "Preços do agente de IA para WhatsApp",
     description: "Um agente, um número e uma franquia clara de respostas. Sem uso ilimitado escondido e sem cobrança automática por excedente.",
     sections: [
-      { title: "O que todos os planos incluem", body: "Central de conversas, base de conhecimento, catálogo, até três perguntas de qualificação e transferência para atendimento humano.", points: ["Um proprietário, agente e número", "Texto, fotos cadastradas e entendimento de mídia compatível", "Suporte de segunda a sexta, 9h–18h BRT"] },
-      { title: "Como funciona o teste", body: "O teste começa somente após a conexão bem-sucedida do WhatsApp e termina em 14 dias ou 100 respostas de IA, o que ocorrer primeiro." },
+      { title: "O que todos os planos incluem", body: "Central de conversas, materiais da empresa, catálogo, até três perguntas antes de chamar sua equipe e atendimento humano.", points: ["Um proprietário, agente e número", "Texto, fotos cadastradas e mensagens de áudio compatíveis", "Suporte de segunda a sexta, 9h–18h BRT"] },
+      { title: "Como funciona o período gratuito", body: "O período gratuito começa somente após a conexão bem-sucedida do WhatsApp e termina em 14 dias ou 100 respostas de IA, o que ocorrer primeiro." },
       { title: "Limites sem surpresa", body: "A Umi avisa em 80% e 100% da franquia. No limite, novas respostas automáticas pausam e a conversa pode seguir com uma pessoa." },
       { title: "Setup assistido opcional", body: "A implantação acompanhada custa R$ 490. Para os dez primeiros pilotos, o setup é gratuito em troca de feedback; depoimentos só são publicados com consentimento." },
     ],
@@ -24,7 +24,7 @@ const pages: Record<string, PublicPageData> = {
   },
   "catalogo-whatsapp": {
     path: "/catalogo-whatsapp",
-    eyebrow: "Catálogo multimodal no WhatsApp",
+    eyebrow: "Produtos com foto no WhatsApp",
     title: "Mostre produtos com foto e preço pelo WhatsApp",
     description: "A Umi entende textos, imagens, mensagens de voz e áudios compatíveis, consulta os dados do catálogo e responde com fotos reais e informações cadastradas pela empresa.",
     sections: [
@@ -48,11 +48,11 @@ const pages: Record<string, PublicPageData> = {
     description: "A Umi aprende com os materiais da sua empresa, responde dúvidas, qualifica oportunidades e chama uma pessoa quando necessário.",
     sections: [
       { title: "Respostas apoiadas em conhecimento", body: "PDFs, DOCX, TXT, Markdown e notas da empresa viram uma base consultável. O agente é configurado para pedir contexto ou transferir quando falta informação confiável." },
-      { title: "Qualificação dentro da conversa", body: "Defina até três perguntas importantes. A Umi pergunta uma por vez e registra um resumo para a equipe." },
+      { title: "Perguntas dentro da conversa", body: "Defina até três perguntas importantes. A Umi pergunta uma por vez e registra um resumo para a equipe." },
       { title: "Transferência humana clara", body: "O cliente pode digitar HUMANO. O proprietário da conta pode assumir, responder e devolver a conversa ao agente pela central de conversas." },
     ],
     faqs: [
-      { question: "Preciso programar?", answer: "Não. Identidade, documentos, perguntas, teste e conexão são configurados em uma jornada guiada." },
+      { question: "Preciso programar?", answer: "Não. Você conta como atende, adiciona uma informação ou produto e faz uma pergunta de teste. A conexão do WhatsApp vem depois." },
       { question: "A IA pode responder qualquer coisa?", answer: "Não. A empresa define fontes e limites, e situações sem segurança devem ser transferidas para uma pessoa." },
     ],
   },
@@ -63,11 +63,11 @@ const pages: Record<string, PublicPageData> = {
     description: "Troque árvores de decisão extensas por um agente guiado pelo conhecimento e pelas regras do seu negócio, mantendo o controle humano.",
     sections: [
       { title: "Chatbot tradicional", body: "Funciona bem para menus e caminhos previsíveis, mas exige manutenção quando perguntas reais não seguem o fluxo desenhado." },
-      { title: "Agente de IA da Umi", body: "Interpreta a pergunta, consulta os materiais cadastrados e conduz uma qualificação curta antes de responder ou transferir." },
-      { title: "O que continua sob controle", body: "Franquia, janela de atendimento, opt-out, transferência humana e permissões são regras da aplicação, não promessas livres do modelo." },
+      { title: "Agente de IA da Umi", body: "Interpreta a pergunta, consulta os materiais cadastrados e faz poucas perguntas importantes antes de responder ou chamar uma pessoa." },
+      { title: "O que continua sob controle", body: "Limites de envio, pedidos para parar mensagens, atendimento humano e permissões seguem regras fixas da Umi." },
     ],
     faqs: [
-      { question: "A Umi substitui uma pessoa?", answer: "Não. Ela cuida da primeira resposta e da qualificação; exceções, urgências e oportunidades importantes seguem para o proprietário assumir." },
+      { question: "A Umi substitui uma pessoa?", answer: "Não. Ela cuida da primeira resposta e de algumas perguntas importantes; exceções, urgências e oportunidades seguem para você assumir." },
       { question: "Posso testar antes de publicar?", answer: "Sim. O onboarding inclui uma conversa de teste antes da conexão do WhatsApp." },
     ],
   },
