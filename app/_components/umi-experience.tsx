@@ -1486,7 +1486,12 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
     setLoggingOut(true);
     setLogoutError("");
     try {
-      const response = await fetch("/api/auth/sign-out", { method: "POST", credentials: "include" });
+      const response = await fetch("/api/auth/sign-out", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "include",
+        body: "{}",
+      });
       if (!response.ok) throw new Error(await responseError(response));
       window.location.replace("/");
     } catch (error) {

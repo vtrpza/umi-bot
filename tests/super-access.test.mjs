@@ -523,7 +523,8 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
 
     const logout = await request(worker, environment, "/api/auth/sign-out", normalCookie, {
       method: "POST",
-      headers: { origin: "http://localhost" },
+      headers: { origin: "http://localhost", "content-type": "application/json" },
+      body: "{}",
     });
     assert.equal(logout.status, 200);
     assert.deepEqual(await logout.json(), { success: true });

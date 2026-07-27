@@ -183,6 +183,7 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
   assert.match(experience, /usedReplies/);
   assert.match(experience, /sidebar-brand-row[\s\S]{0,300}onClick=\{openDashboard\}/);
   assert.match(experience, /setup-topbar[\s\S]{0,300}onClick=\{exitWizard\}/);
+  assert.match(experience, /\/api\/auth\/sign-out[\s\S]{0,300}"content-type": "application\/json"[\s\S]{0,300}body: "\{\}"/);
   assert.match(experience, /window\.location\.replace\("\/"\)/);
   assert.match(worker, /processIntegrationBatch/);
   assert.match(worker, /runScheduledMaintenance/);
