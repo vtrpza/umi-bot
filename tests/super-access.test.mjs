@@ -68,6 +68,7 @@ async function migratedDatabase() {
     "0010_rainy_cannonball.sql",
     "0011_conversation_control.sql",
     "0012_milky_synch.sql",
+    "0013_whole_tyger_tiger.sql",
   ]) {
     const migration = await readFile(new URL(`../drizzle/${name}`, import.meta.url), "utf8");
     sqlite.exec(migration.replaceAll("--> statement-breakpoint", ""));

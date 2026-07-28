@@ -283,3 +283,100 @@ test("migration 0012 classifica ofertas e corrige o onboarding legado com evidê
     db.close();
   }
 });
+
+test("migration 0013 aceita ready e preserva todos os dados dos estágios de lead existentes", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = ON");
+    db.exec(await migration("0000_glamorous_norrin_radd.sql"));
+    db.exec(`
+      INSERT INTO user (id, name, email)
+      VALUES ('user-leads', 'Leads', 'leads@example.test');
+      INSERT INTO workspaces (id, owner_id, name)
+      VALUES ('workspace-leads', 'user-leads', 'Leads');
+    `);
+
+    const expected = ["new", "collecting", "qualified", "handoff"].map((stage, index) => ({
+      id: `lead-${stage}`,
+      workspace_id: "workspace-leads",
+      conversation_id: `conversation-${stage}`,
+      stage,
+      answers: JSON.stringify({ [`q${index + 1}`]: `answer-${stage}` }),
+      summary: `summary-${stage}`,
+      created_at: 100 + index,
+      updated_at: 200 + index,
+    }));
+    for (const row of expected) {
+      db.prepare(`INSERT INTO conversations (id, workspace_id, wa_contact_id)
+        VALUES (?, ?, ?)`)
+        .run(row.conversation_id, row.workspace_id, `contact-${row.stage}`);
+      db.prepare(`INSERT INTO lead_records
+        (id, workspace_id, conversation_id, stage, answers, summary, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(...Object.values(row));
+    }
+
+    for (const name of [
+      "0001_graceful_katie_power.sql",
+      "0002_silly_aqueduct.sql",
+      "0003_chemical_purple_man.sql",
+      "0004_lucky_skreet.sql",
+      "0005_chunky_nightshade.sql",
+      "0006_productive_queen_noir.sql",
+      "0007_wakeful_stark_industries.sql",
+      "0008_cloudy_captain_universe.sql",
+      "0009_abnormal_scarlet_witch.sql",
+      "0010_rainy_cannonball.sql",
+      "0011_conversation_control.sql",
+      "0012_milky_synch.sql",
+    ]) db.exec(await migration(name));
+    db.exec(await migration("0013_whole_tyger_tiger.sql"));
+
+    const ready = {
+      id: "lead-ready",
+      workspace_id: "workspace-leads",
+      conversation_id: "conversation-ready",
+      stage: "ready",
+      answers: JSON.stringify({ q5: "answer-ready" }),
+      summary: "summary-ready",
+      created_at: 104,
+      updated_at: 204,
+    };
+    db.prepare(`INSERT INTO conversations (id, workspace_id, wa_contact_id)
+      VALUES (?, ?, ?)`)
+      .run(ready.conversation_id, ready.workspace_id, "contact-ready");
+    db.prepare(`INSERT INTO lead_records
+      (id, workspace_id, conversation_id, stage, answers, summary, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(...Object.values(ready));
+    expected.push(ready);
+
+    const actual = db.prepare(`SELECT
+      id, workspace_id, conversation_id, stage, answers, summary, created_at, updated_at
+      FROM lead_records ORDER BY created_at`).all().map((row) => ({ ...row }));
+    assert.deepEqual(actual, expected);
+    assert.throws(
+      () => db.prepare(`INSERT INTO lead_records
+        (id, workspace_id, conversation_id, stage)
+        VALUES ('lead-paid', 'workspace-leads', 'conversation-ready', 'paid')`).run(),
+      /CHECK constraint failed/,
+    );
+    db.exec(`
+      INSERT INTO user (id, name, email)
+      VALUES ('user-other', 'Other', 'other@example.test');
+      INSERT INTO workspaces (id, owner_id, name)
+      VALUES ('workspace-other', 'user-other', 'Other');
+      INSERT INTO conversations (id, workspace_id, wa_contact_id)
+      VALUES ('conversation-other', 'workspace-other', 'contact-other');
+    `);
+    assert.throws(
+      () => db.prepare(`INSERT INTO lead_records
+        (id, workspace_id, conversation_id, stage)
+        VALUES ('lead-cross-workspace', 'workspace-leads', 'conversation-other', 'new')`).run(),
+      /FOREIGN KEY constraint failed/,
+    );
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    db.close();
+  }
+});

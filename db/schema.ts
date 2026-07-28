@@ -462,7 +462,7 @@ export const leadRecords = sqliteTable(
     ),
     check(
       "lead_records_stage_check",
-      sql`${table.stage} in ('new', 'collecting', 'qualified', 'handoff')`
+      sql`${table.stage} in ('new', 'collecting', 'qualified', 'handoff', 'ready')`
     ),
   ]
 );
