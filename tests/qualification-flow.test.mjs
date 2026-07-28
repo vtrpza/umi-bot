@@ -575,6 +575,73 @@ for (const checkpoint of [
   });
 }
 
+test("Queue respeita opt-out posterior ao resultado persistido sem recuperar purchase-ready", { concurrency: false }, async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  const event = seed(sqlite);
+  seedReadyRecovery(sqlite, event, "sent");
+  sqlite.prepare(
+    "UPDATE conversations SET opted_out_at = ?, mode = 'closed' WHERE id = 'conversation-fixture'",
+  ).run(Date.now());
+  const originalFetch = globalThis.fetch;
+  let externalCalls = 0;
+  globalThis.fetch = async () => {
+    externalCalls += 1;
+    throw new Error("Recuperação após opt-out não deve acessar HTTP");
+  };
+  try {
+    const worker = await builtWorker();
+    const retry = delivery(event);
+    await worker.queue(retry.batch, environment(d1));
+    assert.deepEqual(retry.counters, { ack: 1, retry: 0 });
+    assert.equal(externalCalls, 0);
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count, 0);
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations WHERE id = 'conversation-fixture'").get() },
+      { mode: "closed", handoff_reason: null },
+    );
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 0);
+    assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'inbound-fixture'").get().status, "ignored");
+    const afterRetry = {
+      outbound: sqlite.prepare(
+        "SELECT status FROM messages WHERE id = 'out:inbound-fixture:purchase-ready'",
+      ).get().status,
+      webhook: { ...sqlite.prepare("SELECT status, attempts FROM webhook_events WHERE id = 'webhook-fixture'").get() },
+    };
+    assert.deepEqual(afterRetry, { outbound: "sent", webhook: { status: "processed", attempts: 2 } });
+
+    const replay = delivery(event);
+    await worker.queue(replay.batch, environment(d1));
+    assert.deepEqual(replay.counters, { ack: 1, retry: 0 });
+    assert.equal(externalCalls, 0);
+    assert.deepEqual(
+      {
+        outbound: sqlite.prepare(
+          "SELECT status FROM messages WHERE id = 'out:inbound-fixture:purchase-ready'",
+        ).get().status,
+        webhook: { ...sqlite.prepare("SELECT status, attempts FROM webhook_events WHERE id = 'webhook-fixture'").get() },
+      },
+      afterRetry,
+    );
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count, 0);
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 0);
+    if (process.env.UMI_QUALIFICATION_QA === "1") {
+      console.log(JSON.stringify({
+        scenario: "purchase-ready-opted-out-recovery",
+        externalCalls,
+        leadReady: 0,
+        conversation: { mode: "closed", handoffReason: null },
+        handoffAudits: 0,
+        retry: retry.counters,
+        replay: replay.counters,
+        ...afterRetry,
+      }));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
 test("Queue nunca rebaixa ready em decisão ou handoff posterior", { concurrency: false }, async () => {
   const { sqlite, d1 } = await migratedDatabase();
   const firstEvent = seed(sqlite);

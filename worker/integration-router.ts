@@ -3337,6 +3337,10 @@ async function processWhatsAppInbound(
   if (!currentConversation) throw new Error("conversation_dependency_missing");
   row.mode = currentConversation.mode;
   row.opted_out_at = currentConversation.opted_out_at;
+  if (row.opted_out_at !== null) {
+    await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
+    return;
+  }
   if (recoveredResult && isPurchaseReadyDecision(recoveredResult)) {
     const recoveredSend = await sendWhatsAppReplyResult(
       db,
@@ -3348,10 +3352,6 @@ async function processWhatsAppInbound(
       claimAttempts,
     );
     await reconcilePurchaseReady(db, event, row, recoveredResult, recoveredSend);
-    return;
-  }
-  if (row.opted_out_at !== null) {
-    await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
     return;
   }
 
