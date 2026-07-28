@@ -1731,7 +1731,8 @@ async function listConversations(db: Database, workspaceId: string, url: URL): P
        AND m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastMessageType,
       (SELECT m.created_at FROM messages m WHERE m.workspace_id = c.workspace_id
        AND m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS lastMessageAt,
-      l.stage AS qualificationStage, l.summary
+      l.stage AS qualificationStage, l.summary,
+      CASE WHEN l.stage = 'ready' THEN 1 ELSE 0 END AS purchaseReady
      FROM conversations c LEFT JOIN lead_records l
        ON l.workspace_id = c.workspace_id AND l.conversation_id = c.id
      WHERE ${rowWhere.join(" AND ")}
@@ -1753,9 +1754,10 @@ async function listConversations(db: Database, workspaceId: string, url: URL): P
     ? `${Number(visibleRows[visibleRows.length - 1].sortAt) || 0}:${String(visibleRows[visibleRows.length - 1].id)}`
     : null;
   return json({
-    conversations: visibleRows.map(({ hasUnread, ...row }) => ({
+    conversations: visibleRows.map(({ hasUnread, purchaseReady, ...row }) => ({
       ...row,
       hasUnread: Boolean(hasUnread),
+      purchaseReady: Boolean(purchaseReady),
       canReply: row.mode === "human"
         && row.optedOutAt === null
         && row.lastInboundAt !== null
@@ -1776,7 +1778,13 @@ async function listMessages(db: Database, workspaceId: string, id: string): Prom
     `SELECT id, contact_name AS contactName, wa_contact_id AS contactId, mode,
        last_inbound_at AS lastInboundAt, window_expires_at AS windowExpiresAt,
        opted_out_at AS optedOutAt, last_read_at AS lastReadAt,
-       handoff_reason AS handoffReason
+       handoff_reason AS handoffReason,
+       CASE WHEN EXISTS (
+         SELECT 1 FROM lead_records l
+         WHERE l.workspace_id = conversations.workspace_id
+           AND l.conversation_id = conversations.id
+           AND l.stage = 'ready'
+       ) THEN 1 ELSE 0 END AS purchaseReady
       FROM conversations WHERE id = ?1 AND workspace_id = ?2`,
   ).bind(id, workspaceId).first<Record<string, unknown>>();
   if (!conversation) throw new ApiError(404, "CONVERSATION_NOT_FOUND", "Conversa não encontrada.");
@@ -1794,7 +1802,7 @@ async function listMessages(db: Database, workspaceId: string, id: string): Prom
      ORDER BY created_at DESC, id DESC LIMIT 100`,
   ).bind(workspaceId, id).all<Record<string, unknown>>()).results.reverse();
   return json({
-    conversation,
+    conversation: { ...conversation, purchaseReady: Boolean(conversation.purchaseReady) },
     messages: rows.map((row) => ({
       ...row,
       hasMedia: undefined,

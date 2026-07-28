@@ -553,3 +553,97 @@ test("contratos mantêm quotas normais e liberam super também no consumidor", a
   assert.match(router, /reserveAiReply\([\s\S]*superWorkspace/);
   assert.match(router, /unlimited[\s\S]*ai_replies = ai_replies \+ 1/);
 });
+
+test("inbox expõe purchaseReady pelo lead do workspace sem alterar lista ou thread", async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  try {
+    const now = Date.now();
+    sqlite.exec(`
+      INSERT INTO user (id, name, email, email_verified) VALUES
+        ('owner-ready-a', 'Owner A', 'owner-a@example.test', 1),
+        ('owner-ready-b', 'Owner B', 'owner-b@example.test', 1);
+      INSERT INTO session (id, user_id, token, expires_at) VALUES
+        ('session-ready-a', 'owner-ready-a', 'token-ready-a', ${now + 60_000}),
+        ('session-ready-b', 'owner-ready-b', 'token-ready-b', ${now + 60_000});
+      INSERT INTO workspaces (id, owner_id, name, status) VALUES
+        ('workspace-ready-a', 'owner-ready-a', 'Workspace A', 'active'),
+        ('workspace-ready-b', 'owner-ready-b', 'Workspace B', 'active');
+      INSERT INTO bots
+        (id, workspace_id, name, company_name, business_description, offering_type, status) VALUES
+        ('bot-ready-a', 'workspace-ready-a', 'Bot A', 'Empresa A', 'Atendimento A', 'services', 'active'),
+        ('bot-ready-b', 'workspace-ready-b', 'Bot B', 'Empresa B', 'Atendimento B', 'services', 'active');
+      INSERT INTO conversations
+        (id, workspace_id, wa_contact_id, contact_name, mode, handoff_reason, last_inbound_at, window_expires_at, updated_at) VALUES
+        ('conversation-ready', 'workspace-ready-a', '5511000000001', 'Cliente pronto', 'human', 'purchase_ready', ${now}, ${now + 86_400_000}, ${now}),
+        ('conversation-collecting', 'workspace-ready-a', '5511000000002', 'Cliente coletando', 'bot', NULL, ${now - 1_000}, ${now + 86_400_000}, ${now - 1_000}),
+        ('conversation-other-workspace', 'workspace-ready-b', '5511000000001', 'Cliente de outro workspace', 'human', 'purchase_ready', ${now}, ${now + 86_400_000}, ${now});
+      INSERT INTO lead_records (id, workspace_id, conversation_id, stage, answers, summary) VALUES
+        ('lead-ready-a', 'workspace-ready-a', 'conversation-ready', 'ready', '{}', 'Interesse confirmado'),
+        ('lead-collecting-a', 'workspace-ready-a', 'conversation-collecting', 'collecting', '{}', 'Ainda qualificando'),
+        ('lead-ready-b', 'workspace-ready-b', 'conversation-other-workspace', 'ready', '{}', 'Outro workspace');
+    `);
+
+    const worker = await builtWorker();
+    const environment = env(d1);
+    const ownerACookie = await sessionCookie("token-ready-a");
+    const ownerBCookie = await sessionCookie("token-ready-b");
+
+    const firstPage = await request(worker, environment, "/api/conversations?limit=1", ownerACookie);
+    assert.equal(firstPage.status, 200);
+    const firstPayload = await firstPage.json();
+    assert.deepEqual(firstPayload.counts, { all: 2, bot: 1, human: 1, closed: 0 });
+    assert.equal(firstPayload.conversations.length, 1);
+    assert.equal(firstPayload.conversations[0].id, "conversation-ready");
+    assert.equal(firstPayload.conversations[0].purchaseReady, true);
+    assert.equal(firstPayload.conversations[0].canReply, true);
+    assert.equal(typeof firstPayload.nextCursor, "string");
+
+    const secondPage = await request(
+      worker,
+      environment,
+      `/api/conversations?limit=1&cursor=${encodeURIComponent(firstPayload.nextCursor)}`,
+      ownerACookie,
+    );
+    assert.equal(secondPage.status, 200);
+    const secondPayload = await secondPage.json();
+    assert.equal(secondPayload.conversations[0].id, "conversation-collecting");
+    assert.equal(secondPayload.conversations[0].purchaseReady, false);
+    assert.equal(secondPayload.nextCursor, null);
+
+    const humanOnly = await request(worker, environment, "/api/conversations?mode=human", ownerACookie);
+    assert.equal(humanOnly.status, 200);
+    assert.deepEqual((await humanOnly.json()).conversations.map((conversation) => conversation.id), ["conversation-ready"]);
+
+    for (const [id, purchaseReady] of [
+      ["conversation-ready", true],
+      ["conversation-collecting", false],
+    ]) {
+      const thread = await request(worker, environment, `/api/conversations/${id}/messages`, ownerACookie);
+      assert.equal(thread.status, 200);
+      assert.equal((await thread.json()).conversation.purchaseReady, purchaseReady);
+    }
+
+    const workspaceBList = await request(worker, environment, "/api/conversations", ownerBCookie);
+    assert.equal(workspaceBList.status, 200);
+    assert.deepEqual((await workspaceBList.json()).conversations.map((conversation) => conversation.id), ["conversation-other-workspace"]);
+    const crossWorkspaceThread = await request(worker, environment, "/api/conversations/conversation-ready/messages", ownerBCookie);
+    assert.equal(crossWorkspaceThread.status, 404);
+
+    for (const action of ["resume", "close"]) {
+      const transition = await request(
+        worker,
+        environment,
+        `/api/conversations/conversation-ready/${action}`,
+        ownerACookie,
+        { method: "POST", headers: { origin: "http://localhost" } },
+      );
+      assert.equal(transition.status, 200);
+      const thread = await request(worker, environment, "/api/conversations/conversation-ready/messages", ownerACookie);
+      const payload = await thread.json();
+      assert.equal(payload.conversation.handoffReason, null);
+      assert.equal(payload.conversation.purchaseReady, true);
+    }
+  } finally {
+    sqlite.close();
+  }
+});
