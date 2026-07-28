@@ -33,6 +33,19 @@ Migrações são aplicadas manualmente antes do deploy. Nunca executar migraçã
 
 O cron reconcilia checkout ambíguo, reenfileira evento preso com limite, aplica retenção e limpa contas cujo período de exportação terminou.
 
+## Smoke local de lead pronto
+
+Use apenas dados sintéticos e os stubs locais do harness antes de publicar uma mudança no fluxo:
+
+1. Entregue uma primeira mensagem de descoberta e confirme que a Umi responde uma pergunta ou recomendação útil.
+2. Envie uma segunda mensagem afirmando explicitamente que quer avançar, depois execute `npm run build && node --import ./tests/register-cloudflare.mjs --test tests/qualification-flow.test.mjs`.
+3. Confira no D1: `lead_records.stage='ready'`, `conversations.mode='human'` e `handoff_reason='purchase_ready'`.
+4. Confira o texto enviado exatamente: **“Perfeito! Vou chamar uma pessoa da equipe para continuar com você.”**. A inbox deve sinalizar positivamente que o cliente quer avançar, mantendo a equipe como responsável.
+5. Reentregue a mesma chave de evento: deve haver ACK, sem segundo envio, nova chamada de modelo ou novo registro de handoff.
+6. Para `send_unknown`, não faça retry automático; confira o WhatsApp e decida manualmente. Um “sim” ambíguo, como “sim, quero saber mais”, permanece em qualificação e não promove `ready`.
+
+`purchase_ready` registra interesse confirmado e handoff, não uma venda, pedido ou pagamento concluído. Carrinho, pedido, pagamento do cliente final, agenda e CRM continuam fora do piloto.
+
 ## Incidente P1
 
 Exemplos: vazamento entre workspaces, cobrança ou mensagem duplicada, segredo exposto, envio indevido em massa.

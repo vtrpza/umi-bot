@@ -47,6 +47,12 @@ A Umi ainda não oferece CRM completo, agenda, campanhas, disparos, múltiplos u
 6. Conecta o número de WhatsApp seguindo as instruções do painel.
 7. Acompanha as conversas e assume o atendimento quando precisar.
 
+### Quando o cliente quer avançar
+
+Depois de apresentar uma opção e perguntar explicitamente qual é o próximo passo, a Umi só marca o lead como pronto quando a mensagem mais recente confirmar esse interesse de forma inequívoca. Nesse caso, responde **“Perfeito! Vou chamar uma pessoa da equipe para continuar com você.”**, encaminha a conversa e destaca o lead positivamente na inbox para a equipe continuar o atendimento.
+
+Esse estado (`purchase_ready`) significa **interesse confirmado**, não venda concluída. A Umi não mantém carrinho, não cria pedido e não recebe o pagamento do cliente final no piloto; a equipe humana confirma condições e conclui a venda.
+
 O teste gratuito começa somente depois que o WhatsApp é conectado com sucesso.
 
 ## Planos e preços
@@ -123,7 +129,7 @@ Ela pode enviar fotos reais cadastradas com os dados informados pela empresa. No
 
 ### O cliente pode comprar e pagar pelo bot?
 
-Não no MVP. A Umi apresenta produtos e pode chamar uma pessoa, mas não mantém carrinho, não fecha pedidos, não recebe pagamentos do consumidor e não sincroniza estoque com ERP.
+Não no MVP. A Umi apresenta produtos e pode chamar uma pessoa quando o cliente confirma que quer avançar, mas não mantém carrinho, não cria ou fecha pedidos, não recebe pagamentos do consumidor e não sincroniza estoque com ERP.
 
 ### Posso assumir uma conversa?
 
