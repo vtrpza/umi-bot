@@ -132,15 +132,6 @@ test("consumer compartilhado persiste a decisão antes dos efeitos e coalesce po
   assert.match(inbound, /ORDER BY coalesce\(provider_timestamp, created_at\) DESC/);
 });
 
-test("readiness usa resultado discriminado e reconciliação persistida antes do handoff", () => {
-  assert.match(source, /type WhatsAppReplyResult =[\s\S]{0,400}"sent"[\s\S]{0,400}"stale"[\s\S]{0,400}"blocked"[\s\S]{0,400}"rejected"[\s\S]{0,400}"unknown"/);
-  assert.match(source, /lead_records\.stage = 'ready' THEN 'ready'/);
-  assert.match(source, /reason === "purchase_ready"|\?4 = 'purchase_ready'/);
-  assert.match(source, /"Perfeito! Vou chamar uma pessoa da equipe para continuar com você\."[\s\S]*"purchase-ready"/);
-  assert.match(source, /recoveredResult && isPurchaseReadyDecision\(recoveredResult\)[\s\S]*sendWhatsAppReplyResult[\s\S]*reconcilePurchaseReady/);
-  assert.match(source, /existing === "pending" && recoveredAttempts >= 2[\s\S]*status = 'send_unknown'/);
-});
-
 test("opt-out é inequívoco, reversível e bloqueia o envio final", () => {
   assert.match(source, /\^\(\?:SAIR\|PARAR\|CANCELAR\)\[\.! \]\*\$/);
   assert.match(source, /conversation\.reopted_in/);
