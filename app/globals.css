@@ -7029,13 +7029,27 @@ h3 {
 }
 
 @media (max-width: 620px) {
+  .app-shell .dashboard-main:has(.inbox-redesign) {
+    display: flex;
+    height: calc(100dvh - 72px - env(safe-area-inset-bottom));
+    min-height: 0;
+    flex-direction: column;
+    overflow: hidden;
+    padding-bottom: 0;
+  }
+
+  .app-shell .dashboard-main:has(.inbox-redesign) .inbox-page-header {
+    flex: 0 0 auto;
+  }
+
   .inbox-redesign-header h1 {
     max-width: 360px;
     font-size: clamp(35px, 11vw, 50px);
   }
 
   .inbox-redesign {
-    height: calc(100dvh - 275px - env(safe-area-inset-bottom));
+    flex: 1 1 0;
+    height: auto;
     min-height: 0;
     border-radius: 17px;
   }

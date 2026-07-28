@@ -266,9 +266,10 @@ test("prioriza opt-out no detalhe e reserva o compositor mobile", async () => {
     experience.indexOf('className={`thread-ownership-bar'),
     experience.indexOf("<PurchaseReadyBanner"),
   );
+  const mobileInboxCss = css.slice(css.indexOf("/* Conversation center"));
 
   assert.match(threadDetail, /selectedConversation\.optedOutAt\s*\?\s*"Mensagens bloqueadas"\s*:/);
   assert.match(threadDetail, /selectedConversation\.optedOutAt\s*\?\s*"Opt-out confirmado"\s*:/);
-  assert.match(css, /@media \(max-width: 620px\) \{[\s\S]{0,500}\.inbox-redesign \{[\s\S]{0,200}height: calc\(100dvh - 275px - env\(safe-area-inset-bottom\)\);/);
-  assert.match(css, /@media \(max-width: 620px\) \{[\s\S]{0,500}\.inbox-redesign \{[\s\S]{0,200}min-height: 0;/);
+  assert.match(mobileInboxCss, /\.app-shell \.dashboard-main:has\(\.inbox-redesign\) \{[\s\S]{0,300}height: calc\(100dvh - 72px - env\(safe-area-inset-bottom\)\);/);
+  assert.match(mobileInboxCss, /\.inbox-redesign \{[\s\S]{0,200}flex: 1 1 0;[\s\S]{0,100}height: auto;[\s\S]{0,100}min-height: 0;/);
 });
