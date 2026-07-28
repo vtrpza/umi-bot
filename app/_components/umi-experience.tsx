@@ -2,6 +2,7 @@
 
 import { ChangeEvent, Fragment, KeyboardEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
+import { ConversationMetaLine, PurchaseReadyBanner, conversationStatus, type ConversationStatusTone } from "./conversation-ready-state";
 import { toast, Toaster } from "./toast";
 import { Skeleton } from "./skeleton";
 
@@ -382,15 +383,6 @@ function previewReply(tone: string, question: string): string {
   if (tone === "Profissional e direto") return `Olá. Posso ajudar. ${next}`;
   if (tone === "Calmo e didático") return `Claro. Vamos por partes. ${next}`;
   return `Claro! Que bom falar com você. ${next}`;
-}
-
-type ConversationStatusTone = "teal" | "amber" | "gray" | "red";
-
-function conversationStatus(mode: Conversation["mode"], optedOutAt?: number | null): { label: string; tone: ConversationStatusTone } {
-  if (optedOutAt) return { label: "Parou mensagens", tone: "red" };
-  if (mode === "human") return { label: "Com você", tone: "amber" };
-  if (mode === "closed") return { label: "Encerrada", tone: "gray" };
-  return { label: "Com a Umi", tone: "teal" };
 }
 
 function conversationLabel(conversation: Conversation): string {
@@ -2108,7 +2100,6 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                        <>
                          <ul className="conversation-list">
                            {filteredConversations.map((conversation) => {
-                             const status = conversationStatus(conversation.mode, conversation.optedOutAt);
                              const visualTone = conversationVisualTone(conversation);
                              const active = selectedConversation?.id === conversation.id;
                              return (
@@ -2122,7 +2113,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                                        <span className="conversation-time">{relativeTime(conversation.lastMessageAt ?? conversation.updatedAt)}</span>
                                      </span>
                                      <span className="conversation-preview">{conversation.lastMessage || (conversation.lastMessageType === "image" ? "Imagem enviada" : conversation.lastMessageType === "audio" ? "Áudio enviado" : "Sem conteúdo disponível")}</span>
-                                     <span className="conversation-meta-line"><span className={`conversation-owner conversation-owner-${status.tone}`}><i />{status.label}</span>{conversation.optedOutAt ? null : conversation.purchaseReady ? <span className="conversation-ready-badge">Quer avançar</span> : conversation.mode === "human" && conversation.handoffReason ? <span className="conversation-reason">{handoffLabel(conversation.handoffReason)}</span> : null}</span>
+                                     <ConversationMetaLine mode={conversation.mode} optedOutAt={conversation.optedOutAt} purchaseReady={conversation.purchaseReady} handoffReasonLabel={conversation.handoffReason ? handoffLabel(conversation.handoffReason) : undefined} />
                                    </span>
                                    {conversation.hasUnread ? <span className="conversation-unread" aria-label="Não lida" /> : null}
                                  </button>
@@ -2162,7 +2153,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                          <span><b>{qualificationLabel(selectedConversation.qualificationStage)}</b>{selectedConversation.summary ? ` · ${selectedConversation.summary}` : ""}</span>
                          <span>{selectedConversation.windowExpiresAt && selectedConversation.windowExpiresAt > clockNow ? `Respostas abertas até ${clockTime(selectedConversation.windowExpiresAt)}` : "Janela de 24h encerrada"}</span>
                        </div>
-                       {selectedConversation.purchaseReady && !selectedConversation.optedOutAt ? <div className="thread-ready-banner" role="status"><strong>Cliente quer avançar</strong><span>Este cliente confirmou interesse. Revise o resumo e continue o atendimento.</span></div> : null}
+                       <PurchaseReadyBanner purchaseReady={selectedConversation.purchaseReady} optedOutAt={selectedConversation.optedOutAt} />
                        <div className="thread-messages" role="log" aria-live="polite" aria-label={`Mensagens de ${conversationLabel(selectedConversation)}`}>
                          {threadLoading ? (
                            <div className="thread-loading-card"><span /><span /><span /></div>

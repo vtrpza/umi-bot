@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { access, readFile } from "node:fs/promises";
 import test from "node:test";
+import { createElement, Fragment } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
 
 const root = new URL("../", import.meta.url);
 
@@ -214,19 +217,41 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
   await access(new URL("public/umi-social-card.png", root));
 });
 
-test("destaca interesse confirmado sem esconder opt-out na inbox", async () => {
+test("renderiza interesse confirmado sem esconder opt-out na inbox", async (t) => {
   const [experience, css] = await Promise.all([
     readFile(new URL("app/_components/umi-experience.tsx", root), "utf8"),
     readFile(new URL("app/globals.css", root), "utf8"),
   ]);
 
+  const vite = await createServer({ configFile: false, appType: "custom", server: { middlewareMode: true } });
+  const { ConversationMetaLine, PurchaseReadyBanner } = await vite.ssrLoadModule("/app/_components/conversation-ready-state.tsx");
+  const renderFixture = ({ purchaseReady, optedOutAt = null }) => renderToStaticMarkup(createElement(Fragment, null,
+    createElement(ConversationMetaLine, { mode: "human", optedOutAt, purchaseReady }),
+    createElement(PurchaseReadyBanner, { optedOutAt, purchaseReady }),
+  ));
+
+  try {
+    const ready = renderFixture({ purchaseReady: true });
+    assert.match(ready, /conversation-owner-amber[^>]*><i><\/i>Com você<\/span>/);
+    assert.match(ready, /<span class="conversation-ready-badge">Quer avançar<\/span>/);
+    assert.match(ready, /<div class="thread-ready-banner" role="status"><strong>Cliente quer avançar<\/strong><span>Este cliente confirmou interesse\. Revise o resumo e continue o atendimento\.<\/span><\/div>/);
+
+    const ordinary = renderFixture({ purchaseReady: false });
+    assert.match(ordinary, /Com você/);
+    assert.doesNotMatch(ordinary, /conversation-ready-badge|thread-ready-banner|Quer avançar|Cliente quer avançar/);
+
+    const optedOut = renderFixture({ purchaseReady: true, optedOutAt: 1 });
+    assert.match(optedOut, /conversation-owner-red[^>]*><i><\/i>Parou mensagens<\/span>/);
+    assert.doesNotMatch(optedOut, /conversation-ready-badge|thread-ready-banner|Quer avançar|Cliente quer avançar/);
+    t.diagnostic(JSON.stringify({ ready, ordinary, optedOut }));
+  } finally {
+    await vite.close();
+  }
+
   assert.match(experience, /purchaseReady:\s*boolean/);
   assert.match(experience, /ready:\s*"Quer avançar"/);
   assert.match(experience, /purchase_ready:\s*"O cliente quer avançar"/);
   assert.match(experience, /if \(conversation\.optedOutAt\) return "red";[\s\S]{0,120}if \(conversation\.purchaseReady\) return "teal";/);
-  assert.match(experience, /conversation\.optedOutAt \? null : conversation\.purchaseReady \? <span className="conversation-ready-badge">Quer avançar<\/span>/);
-  assert.match(experience, /selectedConversation\.purchaseReady\s*&&\s*!selectedConversation\.optedOutAt/);
-  assert.match(experience, /role="status"[\s\S]{0,240}Cliente quer avançar[\s\S]{0,240}Este cliente confirmou interesse\. Revise o resumo e continue o atendimento\./);
   assert.doesNotMatch(experience, /Compra aprovada|Compra concluída|Pagamento concluído/);
   assert.match(css, /\.conversation-ready-badge[\s\S]{0,400}var\(--app-signal\)[\s\S]{0,400}var\(--app-signal-ink\)/);
   assert.match(css, /\.thread-ready-banner[\s\S]{0,500}overflow-wrap:\s*anywhere/);
