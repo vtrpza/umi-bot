@@ -256,3 +256,19 @@ test("renderiza interesse confirmado sem esconder opt-out na inbox", async (t) =
   assert.match(css, /\.conversation-ready-badge[\s\S]{0,400}var\(--app-signal\)[\s\S]{0,400}var\(--app-signal-ink\)/);
   assert.match(css, /\.thread-ready-banner[\s\S]{0,500}overflow-wrap:\s*anywhere/);
 });
+
+test("prioriza opt-out no detalhe e reserva o compositor mobile", async () => {
+  const [experience, css] = await Promise.all([
+    readFile(new URL("app/_components/umi-experience.tsx", root), "utf8"),
+    readFile(new URL("app/globals.css", root), "utf8"),
+  ]);
+  const threadDetail = experience.slice(
+    experience.indexOf('className={`thread-ownership-bar'),
+    experience.indexOf("<PurchaseReadyBanner"),
+  );
+
+  assert.match(threadDetail, /selectedConversation\.optedOutAt\s*\?\s*"Mensagens bloqueadas"\s*:/);
+  assert.match(threadDetail, /selectedConversation\.optedOutAt\s*\?\s*"Opt-out confirmado"\s*:/);
+  assert.match(css, /@media \(max-width: 620px\) \{[\s\S]{0,500}\.inbox-redesign \{[\s\S]{0,200}height: calc\(100dvh - 275px - env\(safe-area-inset-bottom\)\);/);
+  assert.match(css, /@media \(max-width: 620px\) \{[\s\S]{0,500}\.inbox-redesign \{[\s\S]{0,200}min-height: 0;/);
+});

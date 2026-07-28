@@ -7035,8 +7035,8 @@ h3 {
   }
 
   .inbox-redesign {
-    height: calc(100dvh - 203px);
-    min-height: 520px;
+    height: calc(100dvh - 275px - env(safe-area-inset-bottom));
+    min-height: 0;
     border-radius: 17px;
   }
 
