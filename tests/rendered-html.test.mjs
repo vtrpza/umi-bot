@@ -213,3 +213,21 @@ test("usa persistência tenant-bound e remove os contratos anônimos do PoC", as
   await access(new URL("public/umi-social-card.svg", root));
   await access(new URL("public/umi-social-card.png", root));
 });
+
+test("destaca interesse confirmado sem esconder opt-out na inbox", async () => {
+  const [experience, css] = await Promise.all([
+    readFile(new URL("app/_components/umi-experience.tsx", root), "utf8"),
+    readFile(new URL("app/globals.css", root), "utf8"),
+  ]);
+
+  assert.match(experience, /purchaseReady:\s*boolean/);
+  assert.match(experience, /ready:\s*"Quer avançar"/);
+  assert.match(experience, /purchase_ready:\s*"O cliente quer avançar"/);
+  assert.match(experience, /if \(conversation\.optedOutAt\) return "red";[\s\S]{0,120}if \(conversation\.purchaseReady\) return "teal";/);
+  assert.match(experience, /conversation\.optedOutAt \? null : conversation\.purchaseReady \? <span className="conversation-ready-badge">Quer avançar<\/span>/);
+  assert.match(experience, /selectedConversation\.purchaseReady\s*&&\s*!selectedConversation\.optedOutAt/);
+  assert.match(experience, /role="status"[\s\S]{0,240}Cliente quer avançar[\s\S]{0,240}Este cliente confirmou interesse\. Revise o resumo e continue o atendimento\./);
+  assert.doesNotMatch(experience, /Compra aprovada|Compra concluída|Pagamento concluído/);
+  assert.match(css, /\.conversation-ready-badge[\s\S]{0,400}var\(--app-signal\)[\s\S]{0,400}var\(--app-signal-ink\)/);
+  assert.match(css, /\.thread-ready-banner[\s\S]{0,500}overflow-wrap:\s*anywhere/);
+});

@@ -6525,6 +6525,20 @@ h3 {
   white-space: nowrap;
 }
 
+.conversation-ready-badge {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  border: 1px solid var(--app-signal);
+  border-radius: 99px;
+  padding: 2px 6px;
+  background: var(--app-signal);
+  color: var(--app-signal-ink);
+  font-weight: 800;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
 .conversation-unread {
   display: block;
   width: 7px;
@@ -6785,6 +6799,25 @@ h3 {
   font-size: 9px;
 }
 
+.thread-ready-banner {
+  display: grid;
+  gap: 3px;
+  border-bottom: 1px solid var(--app-signal);
+  padding: 10px 22px;
+  background: var(--app-signal);
+  color: var(--app-signal-ink);
+  overflow-wrap: anywhere;
+}
+
+.thread-ready-banner strong {
+  font-size: 11px;
+}
+
+.thread-ready-banner span {
+  font-size: 10px;
+  line-height: 1.4;
+}
+
 .inbox-redesign .thread-messages {
   gap: 12px;
   padding: 26px 28px;
@@ -7034,7 +7067,8 @@ h3 {
   }
 
   .thread-ownership-bar,
-  .inbox-redesign .thread-context-bar {
+  .inbox-redesign .thread-context-bar,
+  .thread-ready-banner {
     padding-inline: 14px;
   }
 

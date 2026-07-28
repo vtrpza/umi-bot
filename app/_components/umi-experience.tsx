@@ -65,6 +65,7 @@ type Conversation = {
   lastReadAt?: number | null;
   hasUnread?: boolean;
   canReply?: boolean;
+  purchaseReady: boolean;
   handoffReason?: string | null;
   qualificationStage?: string | null;
   summary?: string | null;
@@ -409,6 +410,7 @@ function conversationInitials(conversation: Conversation): string {
 }
 
 const handoffReasons: Record<string, string> = {
+  purchase_ready: "O cliente quer avançar",
   human_requested: "O cliente pediu uma pessoa",
   unsupported_media: "A mensagem precisa de contexto humano",
   unsupported_audio_format: "O áudio não pôde ser processado",
@@ -423,7 +425,14 @@ const qualificationStages: Record<string, string> = {
   collecting: "Fazendo perguntas",
   qualified: "Pronto para você",
   handoff: "Com atendimento",
+  ready: "Quer avançar",
 };
+
+function conversationVisualTone(conversation: Conversation): ConversationStatusTone {
+  if (conversation.optedOutAt) return "red";
+  if (conversation.purchaseReady) return "teal";
+  return conversationStatus(conversation.mode, conversation.optedOutAt).tone;
+}
 
 function handoffLabel(reason?: string | null): string {
   return reason ? handoffReasons[reason] ?? "A conversa precisa de uma pessoa" : "A conversa precisa de uma pessoa";
@@ -2100,19 +2109,20 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                          <ul className="conversation-list">
                            {filteredConversations.map((conversation) => {
                              const status = conversationStatus(conversation.mode, conversation.optedOutAt);
+                             const visualTone = conversationVisualTone(conversation);
                              const active = selectedConversation?.id === conversation.id;
                              return (
                                <li key={conversation.id}>
                                  <button type="button" aria-current={active ? "true" : undefined} className={`conversation-row inbox-conversation-row${active ? " is-active" : ""}${conversation.hasUnread ? " is-unread" : ""}`} onClick={() => void openConversation(conversation)}>
-                                   <span className={`conversation-rail conversation-rail-${status.tone}`} aria-hidden="true" />
-                                   <span className="conversation-avatar">{conversationInitials(conversation)}</span>
+                                   <span className={`conversation-rail conversation-rail-${visualTone}`} aria-hidden="true" />
+                                   <span className={`conversation-avatar conversation-avatar-${visualTone}`}>{conversationInitials(conversation)}</span>
                                    <span className="conversation-main">
                                      <span className="conversation-top">
                                        <strong>{conversationLabel(conversation)}</strong>
                                        <span className="conversation-time">{relativeTime(conversation.lastMessageAt ?? conversation.updatedAt)}</span>
                                      </span>
                                      <span className="conversation-preview">{conversation.lastMessage || (conversation.lastMessageType === "image" ? "Imagem enviada" : conversation.lastMessageType === "audio" ? "Áudio enviado" : "Sem conteúdo disponível")}</span>
-                                     <span className="conversation-meta-line"><span className={`conversation-owner conversation-owner-${status.tone}`}><i />{status.label}</span>{conversation.mode === "human" && conversation.handoffReason ? <span className="conversation-reason">{handoffLabel(conversation.handoffReason)}</span> : null}</span>
+                                     <span className="conversation-meta-line"><span className={`conversation-owner conversation-owner-${status.tone}`}><i />{status.label}</span>{conversation.optedOutAt ? null : conversation.purchaseReady ? <span className="conversation-ready-badge">Quer avançar</span> : conversation.mode === "human" && conversation.handoffReason ? <span className="conversation-reason">{handoffLabel(conversation.handoffReason)}</span> : null}</span>
                                    </span>
                                    {conversation.hasUnread ? <span className="conversation-unread" aria-label="Não lida" /> : null}
                                  </button>
@@ -2134,10 +2144,10 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                      <div className="conversation-thread inbox-conversation-thread">
                        <header className="thread-header inbox-thread-header">
                          <button type="button" className="thread-back" aria-label="Voltar para conversas" onClick={closeConversationThread}>←</button>
-                         <span className={`conversation-avatar conversation-avatar-lg conversation-avatar-${conversationStatus(selectedConversation.mode, selectedConversation.optedOutAt).tone}`}>{conversationInitials(selectedConversation)}</span>
+                         <span className={`conversation-avatar conversation-avatar-lg conversation-avatar-${conversationVisualTone(selectedConversation)}`}>{conversationInitials(selectedConversation)}</span>
                          <span className="thread-identity">
                            <strong>{conversationLabel(selectedConversation)}</strong>
-                           <span className="thread-sub"><span className={`thread-owner-mark thread-owner-mark-${conversationStatus(selectedConversation.mode, selectedConversation.optedOutAt).tone}`} /><span>{conversationStatus(selectedConversation.mode, selectedConversation.optedOutAt).label}</span>{selectedConversation.contactId ? <span className="thread-contact-number">{conversationLabel({ ...selectedConversation, contactName: null })}</span> : null}</span>
+                           <span className="thread-sub"><span className={`thread-owner-mark thread-owner-mark-${conversationVisualTone(selectedConversation)}`} /><span>{conversationStatus(selectedConversation.mode, selectedConversation.optedOutAt).label}</span>{selectedConversation.contactId ? <span className="thread-contact-number">{conversationLabel({ ...selectedConversation, contactName: null })}</span> : null}</span>
                          </span>
                          <span className="thread-actions">
                            <span className="thread-live-mark"><i />{liveStateLabel}</span>
@@ -2152,6 +2162,7 @@ export function UmiExperience({ initialView = "dashboard", initialStep = 0, mode
                          <span><b>{qualificationLabel(selectedConversation.qualificationStage)}</b>{selectedConversation.summary ? ` · ${selectedConversation.summary}` : ""}</span>
                          <span>{selectedConversation.windowExpiresAt && selectedConversation.windowExpiresAt > clockNow ? `Respostas abertas até ${clockTime(selectedConversation.windowExpiresAt)}` : "Janela de 24h encerrada"}</span>
                        </div>
+                       {selectedConversation.purchaseReady && !selectedConversation.optedOutAt ? <div className="thread-ready-banner" role="status"><strong>Cliente quer avançar</strong><span>Este cliente confirmou interesse. Revise o resumo e continue o atendimento.</span></div> : null}
                        <div className="thread-messages" role="log" aria-live="polite" aria-label={`Mensagens de ${conversationLabel(selectedConversation)}`}>
                          {threadLoading ? (
                            <div className="thread-loading-card"><span /><span /><span /></div>
