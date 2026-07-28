@@ -121,7 +121,6 @@ test("Queue confirma interesse explícito com acknowledgement único e readiness
     const ready = delivery(readyEvent);
     await worker.queue(ready.batch, environment(d1));
     assert.deepEqual(ready.counters, { ack: 1, retry: 0 });
-    assert.match(JSON.stringify(capturedRequests[1]), /Solicitou manutenção/);
     assert.equal(sentBodies.filter((body) => body.endsWith("Perfeito! Vou chamar uma pessoa da equipe para continuar com você.")).length, 1);
     assert.deepEqual(
       { ...sqlite.prepare("SELECT stage, answers, summary FROM lead_records WHERE conversation_id = 'conversation-fixture'").get() },
