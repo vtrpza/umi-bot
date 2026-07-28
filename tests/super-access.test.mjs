@@ -27,8 +27,10 @@ function d1Database(sqlite) {
         return { results: sqlite.prepare(sql).all(...values).map((row) => ({ ...row })), success: true, meta: {} };
       },
       async run() {
-        const result = sqlite.prepare(sql).run(...values);
-        return { results: [], success: true, meta: { changes: Number(result.changes) } };
+        const before = sqlite.prepare("SELECT total_changes() AS changes").get().changes;
+        sqlite.prepare(sql).run(...values);
+        const after = sqlite.prepare("SELECT total_changes() AS changes").get().changes;
+        return { results: [], success: true, meta: { changes: Number(after - before) } };
       },
       async raw() {
         return sqlite.prepare(sql).all(...values).map((row) => Object.values(row));
@@ -290,12 +292,13 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
     let releaseConcurrentTests = () => {};
     let concurrentTestWaiters = 0;
     globalThis.fetch = async (input, init = {}) => {
-      if (String(input).endsWith("/moderations")) {
+      const url = String(input);
+      if (url.endsWith("/moderations")) {
         const flagged = rejectNextBriefing;
         rejectNextBriefing = false;
         return Response.json({ results: [{ flagged }] });
       }
-      if (String(input).endsWith("/responses")) {
+      if (url.endsWith("/responses")) {
         const body = JSON.parse(String(init.body));
         if (body.text?.format?.name === "umi_agent_draft") {
           return Response.json({
@@ -328,7 +331,12 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
           usage: { input_tokens: 25, output_tokens: 8 },
         });
       }
-      throw new Error(`unexpected request: ${String(input)}`);
+      if (url.endsWith("/vector_stores")) return Response.json({ id: "vs_onboarding_upload" });
+      if (url.includes("/vector_stores/") && url.endsWith("/files")) {
+        return Response.json({ status: "in_progress" });
+      }
+      if (url.endsWith("/files")) return Response.json({ id: "file-onboarding-upload", filename: "contexto.txt" });
+      throw new Error(`unexpected request: ${url}`);
     };
     try {
       const generation = await request(worker, environment, "/api/agent/generate", superCookie, {
@@ -357,6 +365,18 @@ test("admin, limites e proteções distinguem visitante, cliente e super", async
         output_tokens: 10,
         cost_micros_usd: 1_250_100,
       });
+
+      const knowledgeForm = new FormData();
+      knowledgeForm.set("files", new File(["Atendimento residencial."], "contexto.txt", { type: "text/plain" }));
+      const knowledgeUpload = await request(worker, environment, "/api/agent/knowledge", superCookie, {
+        method: "POST",
+        headers: { origin: "http://localhost", "content-length": "512" },
+        body: knowledgeForm,
+      });
+      assert.equal(knowledgeUpload.status, 201);
+      const knowledgePayload = await knowledgeUpload.json();
+      assert.equal(knowledgePayload.files[0].fileId, "file-onboarding-upload");
+      assert.equal(sqlite.prepare("SELECT vector_store_id FROM bots WHERE id = ?").get("bot-super").vector_store_id, "vs_onboarding_upload");
 
       rejectNextBriefing = true;
       const rejectedGeneration = await request(worker, environment, "/api/agent/generate", superCookie, {

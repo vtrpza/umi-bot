@@ -898,7 +898,7 @@ async function uploadKnowledge(
     file.size,
     ...(context.isSuper ? [otherBatchLock] : [limits.files, limits.bytes, otherBatchLock]),
   )));
-  if (reserved.some((result) => result.meta.changes !== 1)) {
+  if (reserved.some((result) => !result.meta.changes)) {
     await releaseReservations(db, context.workspace.id, reservationIds);
     throw new ApiError(409, "KNOWLEDGE_QUOTA", "Outro envio ocupou o limite disponível.");
   }
@@ -956,7 +956,7 @@ async function uploadKnowledge(
     ).bind(uploaded.vectorStoreId, context.bot.id, context.workspace.id));
   }
   const saved = await db.batch(updates);
-  if (saved.some((result) => result.meta.changes !== 1)) {
+  if (saved.some((result) => !result.meta.changes)) {
     await releaseReservations(db, context.workspace.id, reservationIds);
     await cleanupUploaded(
       env,
@@ -1245,7 +1245,7 @@ async function createProduct(
       input.priceCents, JSON.stringify(input.options), input.available ? 1 : 0,
       imageKey, image.mediaType, MAX_PRODUCTS,
     ).run();
-    inserted = result.meta.changes === 1;
+    inserted = result.meta.changes > 0;
   } catch (error) {
     const racedReplay = await db.prepare(
       `SELECT id, workspace_id, sku, name, description, price_cents, currency,
@@ -1360,7 +1360,7 @@ async function updateProduct(
     }
     throw error;
   }
-  if (updated.meta.changes !== 1) {
+  if (!updated.meta.changes) {
     if (replacementKey && bucket) {
       await deferMediaCleanup(db, bucket, context.workspace.id, replacementKey);
     }
@@ -1402,7 +1402,7 @@ async function removeProduct(
     ).bind(id, context.workspace.id, current.updated_at),
   ]);
   const removed = results[1];
-  if (removed.meta.changes !== 1) throw new ApiError(409, "PRODUCT_NOT_REMOVED", "O produto mudou durante a solicitação.");
+  if (!removed.meta.changes) throw new ApiError(409, "PRODUCT_NOT_REMOVED", "O produto mudou durante a solicitação.");
   await completeMediaCleanup(db, mediaBucket(env), context.workspace.id, cleanupId, current.image_key);
   await recordAudit(db, context.workspace.id, null, "catalog.product.deleted", { productId: id });
   return empty();
