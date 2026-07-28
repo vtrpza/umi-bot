@@ -200,12 +200,21 @@ export function agentResult(decision = readyDecision()) {
     decision,
     sources: [],
     model: "gpt-test",
-    usage: { inputTokens: 1, outputTokens: 1, fileSearchCalls: 0, costMicrosUsd: 0 },
+    usage: { inputTokens: 13, outputTokens: 7, fileSearchCalls: 2, costMicrosUsd: 345 },
   };
 }
 
 export function seedReadyRecovery(sqlite, event, outboundStatus, leadSaved = false) {
   const result = agentResult();
+  const month = new Date().toISOString().slice(0, 7);
+  sqlite.prepare(
+    `INSERT INTO usage_monthly (workspace_id, month, ai_replies)
+     VALUES ('workspace-fixture', ?, 1)`,
+  ).run(month);
+  sqlite.prepare(
+    `INSERT INTO audit_events (id, workspace_id, kind, metadata)
+     VALUES (?, 'workspace-fixture', 'usage.ai_reply_reserved', ?)`,
+  ).run(`usage:${event.entityId}`, JSON.stringify({ month }));
   sqlite.prepare(
     `UPDATE webhook_events SET status = 'failed', attempts = 1, result_json = ?, result_expires_at = ?
      WHERE event_id = ?`,

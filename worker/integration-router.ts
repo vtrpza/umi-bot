@@ -2478,6 +2478,8 @@ async function reconcilePurchaseReady(
     case "rejected":
     case "unknown": {
       const workspaceId = event.workspaceId!;
+      const month = new Date().toISOString().slice(0, 7);
+      const usageMarker = `usage-openai:${event.entityId}`;
       const capturedAnswers = Object.fromEntries(
         result.decision.capturedAnswers.map((item) => [item.questionId, item.value]),
       );
@@ -2487,6 +2489,33 @@ async function reconcilePurchaseReady(
              updated_at = unixepoch() * 1000
            WHERE id = ?1 AND workspace_id = ?2 AND opted_out_at IS NULL`,
         ).bind(row.conversation_id, workspaceId),
+        db.prepare(
+          "INSERT OR IGNORE INTO usage_monthly (workspace_id, month) VALUES (?1, ?2)",
+        ).bind(workspaceId, month),
+        db.prepare(
+          `UPDATE usage_monthly SET input_tokens = input_tokens + ?1,
+             output_tokens = output_tokens + ?2, file_search_calls = file_search_calls + ?3,
+             cost_micros_usd = cost_micros_usd + ?4, updated_at = unixepoch() * 1000
+           WHERE workspace_id = ?5 AND month = ?6
+             AND NOT EXISTS (SELECT 1 FROM audit_events WHERE id = ?7)
+             AND EXISTS (SELECT 1 FROM conversations WHERE id = ?8 AND workspace_id = ?5
+               AND opted_out_at IS NULL AND mode = 'human' AND handoff_reason = 'purchase_ready')`,
+        ).bind(
+          result.usage.inputTokens,
+          result.usage.outputTokens,
+          result.usage.fileSearchCalls,
+          result.usage.costMicrosUsd,
+          workspaceId,
+          month,
+          usageMarker,
+          row.conversation_id,
+        ),
+        db.prepare(
+          `INSERT OR IGNORE INTO audit_events (id, workspace_id, kind, metadata)
+           SELECT ?1, ?2, 'usage.provider_cost_recorded', '{}' FROM conversations
+           WHERE id = ?3 AND workspace_id = ?2 AND opted_out_at IS NULL
+             AND mode = 'human' AND handoff_reason = 'purchase_ready'`,
+        ).bind(usageMarker, workspaceId, row.conversation_id),
         db.prepare(
           `INSERT INTO lead_records (id, workspace_id, conversation_id, stage, answers, summary)
            SELECT ?1, ?2, ?3, 'ready', ?4, ?5 FROM conversations
