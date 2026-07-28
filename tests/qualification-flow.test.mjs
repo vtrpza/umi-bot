@@ -199,6 +199,43 @@ function agentResult(decision = readyDecision()) {
   };
 }
 
+function seedReadyRecovery(sqlite, event, outboundStatus, leadSaved = false) {
+  const result = agentResult();
+  sqlite.prepare(
+    `UPDATE webhook_events SET status = 'failed', attempts = 1, result_json = ?, result_expires_at = ?
+     WHERE event_id = ?`,
+  ).run(JSON.stringify(result), Date.now() + 60_000, event.eventKey);
+  sqlite.prepare(
+    `INSERT INTO messages
+       (id, workspace_id, conversation_id, direction, type, body, status, content_expires_at)
+     VALUES ('out:inbound-fixture:purchase-ready', 'workspace-fixture', 'conversation-fixture',
+       'outbound', 'text', 'Perfeito! Vou chamar uma pessoa da equipe para continuar com você.', ?, ?)`,
+  ).run(outboundStatus, Date.now() + 60_000);
+  if (leadSaved) {
+    sqlite.prepare(
+      `INSERT INTO lead_records (id, workspace_id, conversation_id, stage, answers, summary)
+       VALUES ('lead-ready-crash', 'workspace-fixture', 'conversation-fixture', 'ready', ?, ?)`,
+    ).run(JSON.stringify({ q1: "Manutenção" }), "Confirmou interesse.");
+  }
+}
+
+function recoveredReadyState(sqlite) {
+  return {
+    outboundStatus: sqlite.prepare(
+      "SELECT status FROM messages WHERE id = 'out:inbound-fixture:purchase-ready'",
+    ).get().status,
+    lead: { ...sqlite.prepare(
+      "SELECT stage, answers, summary FROM lead_records WHERE conversation_id = 'conversation-fixture'",
+    ).get() },
+    conversation: { ...sqlite.prepare(
+      "SELECT mode, handoff_reason FROM conversations WHERE id = 'conversation-fixture'",
+    ).get() },
+    handoffAudits: sqlite.prepare(
+      "SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'",
+    ).get().count,
+  };
+}
+
 test("Queue persiste a qualificação collecting e torna o replay inerte", { concurrency: false }, async () => {
   const { sqlite, d1 } = await migratedDatabase();
   const event = seed(sqlite);
@@ -482,6 +519,61 @@ test("Queue recupera acknowledgement pending como send_unknown sem reenviar", { 
     sqlite.close();
   }
 });
+
+for (const checkpoint of [
+  { status: "sent", leadSaved: false, scenario: "sent" },
+  { status: "failed", leadSaved: false, scenario: "failed" },
+  { status: "send_unknown", leadSaved: false, scenario: "send_unknown" },
+  { status: "sent", leadSaved: true, scenario: "post-save" },
+]) {
+  test(`Queue retoma crash no checkpoint ${checkpoint.scenario} sem modelo nem reenvio`, { concurrency: false }, async () => {
+    const { sqlite, d1 } = await migratedDatabase();
+    const event = seed(sqlite);
+    seedReadyRecovery(sqlite, event, checkpoint.status, checkpoint.leadSaved);
+    const originalFetch = globalThis.fetch;
+    let externalCalls = 0;
+    globalThis.fetch = async () => {
+      externalCalls += 1;
+      throw new Error("Recuperação persistida não deve acessar HTTP");
+    };
+    try {
+      const worker = await builtWorker();
+      const retry = delivery(event);
+      await worker.queue(retry.batch, environment(d1));
+      assert.deepEqual(retry.counters, { ack: 1, retry: 0 });
+      assert.equal(externalCalls, 0);
+      const afterRetry = recoveredReadyState(sqlite);
+      assert.deepEqual(afterRetry, {
+        outboundStatus: checkpoint.status,
+        lead: {
+          stage: "ready",
+          answers: JSON.stringify({ q1: "Manutenção" }),
+          summary: "Confirmou interesse.",
+        },
+        conversation: { mode: "human", handoff_reason: "purchase_ready" },
+        handoffAudits: 1,
+      });
+
+      const replay = delivery(event);
+      await worker.queue(replay.batch, environment(d1));
+      assert.deepEqual(replay.counters, { ack: 1, retry: 0 });
+      assert.equal(externalCalls, 0);
+      assert.deepEqual(recoveredReadyState(sqlite), afterRetry);
+      if (process.env.UMI_QUALIFICATION_QA === "1") {
+        console.log(JSON.stringify({
+          scenario: `purchase-ready-${checkpoint.scenario}-crash-recovery`,
+          ...afterRetry,
+          externalCalls,
+          retry: retry.counters,
+          replay: replay.counters,
+        }));
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
+}
 
 test("Queue nunca rebaixa ready em decisão ou handoff posterior", { concurrency: false }, async () => {
   const { sqlite, d1 } = await migratedDatabase();
