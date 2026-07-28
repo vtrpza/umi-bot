@@ -5,7 +5,7 @@ import test from "node:test";
 
 // allow: SIZE_OK — executable Worker/D1/Queue fixture kept together so automated and manual QA cannot drift.
 
-function d1Database(sqlite) {
+function d1Database(sqlite, hooks = {}) {
   function statement(sql) {
     let values = [];
     return {
@@ -15,6 +15,7 @@ function d1Database(sqlite) {
       },
       async first(column) {
         const row = sqlite.prepare(sql).get(...values);
+        await hooks.afterFirst?.(sql);
         if (!row) return null;
         return column ? row[column] ?? null : { ...row };
       },
@@ -34,8 +35,15 @@ function d1Database(sqlite) {
     prepare(sql) { return statement(sql); },
     async batch(statements) {
       const results = [];
-      for (const prepared of statements) results.push(await prepared.run());
-      return results;
+      sqlite.exec("BEGIN");
+      try {
+        for (const prepared of statements) results.push(await prepared.run());
+        sqlite.exec("COMMIT");
+        return results;
+      } catch (error) {
+        sqlite.exec("ROLLBACK");
+        throw error;
+      }
     },
     async exec(sql) {
       sqlite.exec(sql);
@@ -46,7 +54,7 @@ function d1Database(sqlite) {
   return db;
 }
 
-async function migratedDatabase() {
+async function migratedDatabase(hooks) {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec("PRAGMA foreign_keys = ON");
   const journal = JSON.parse(await readFile(new URL("../drizzle/meta/_journal.json", import.meta.url), "utf8"));
@@ -54,7 +62,7 @@ async function migratedDatabase() {
     const migration = await readFile(new URL(`../drizzle/${tag}.sql`, import.meta.url), "utf8");
     sqlite.exec(migration.replaceAll("--> statement-breakpoint", ""));
   }
-  return { sqlite, d1: d1Database(sqlite) };
+  return { sqlite, d1: d1Database(sqlite, hooks) };
 }
 
 async function builtWorker() {
@@ -575,67 +583,158 @@ for (const checkpoint of [
   });
 }
 
-test("Queue respeita opt-out posterior ao resultado persistido sem recuperar purchase-ready", { concurrency: false }, async () => {
-  const { sqlite, d1 } = await migratedDatabase();
-  const event = seed(sqlite);
-  seedReadyRecovery(sqlite, event, "sent");
-  sqlite.prepare(
-    "UPDATE conversations SET opted_out_at = ?, mode = 'closed' WHERE id = 'conversation-fixture'",
-  ).run(Date.now());
-  const originalFetch = globalThis.fetch;
-  let externalCalls = 0;
-  globalThis.fetch = async () => {
-    externalCalls += 1;
-    throw new Error("Recuperação após opt-out não deve acessar HTTP");
-  };
-  try {
-    const worker = await builtWorker();
-    const retry = delivery(event);
-    await worker.queue(retry.batch, environment(d1));
-    assert.deepEqual(retry.counters, { ack: 1, retry: 0 });
-    assert.equal(externalCalls, 0);
-    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count, 0);
-    assert.deepEqual(
-      { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations WHERE id = 'conversation-fixture'").get() },
-      { mode: "closed", handoff_reason: null },
-    );
-    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 0);
-    assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'inbound-fixture'").get().status, "ignored");
-    const afterRetry = {
-      outbound: sqlite.prepare(
-        "SELECT status FROM messages WHERE id = 'out:inbound-fixture:purchase-ready'",
-      ).get().status,
-      webhook: { ...sqlite.prepare("SELECT status, attempts FROM webhook_events WHERE id = 'webhook-fixture'").get() },
+for (const checkpoint of [
+  { status: "sent", leadSaved: false, scenario: "sent" },
+  { status: "failed", leadSaved: false, scenario: "failed" },
+  { status: "send_unknown", leadSaved: false, scenario: "send_unknown" },
+  { status: "sent", leadSaved: true, scenario: "post-save" },
+]) {
+  test(`Queue serializa opt-out concorrente contra recovery ${checkpoint.scenario}`, { concurrency: false }, async () => {
+    let optOutCommits = 0;
+    const { sqlite, d1 } = await migratedDatabase({
+      afterFirst(sql) {
+        if (optOutCommits || !sql.includes("SELECT mode, opted_out_at FROM conversations")) return;
+        sqlite.exec(`
+          BEGIN;
+          UPDATE conversations SET opted_out_at = 2000, mode = 'closed', handoff_reason = NULL
+            WHERE id = 'conversation-fixture';
+          INSERT INTO audit_events (id, workspace_id, kind, metadata)
+            VALUES ('opt-out-race', 'workspace-fixture', 'conversation.opted_out', '{}');
+          COMMIT;
+        `);
+        optOutCommits += 1;
+      },
+    });
+    const event = seed(sqlite);
+    seedReadyRecovery(sqlite, event, checkpoint.status, checkpoint.leadSaved);
+    const usageBefore = { ...sqlite.prepare(
+      "SELECT ai_replies, input_tokens, output_tokens, file_search_calls, cost_micros_usd, meta_messages FROM usage_monthly",
+    ).get() };
+    const auditsBefore = sqlite.prepare("SELECT count(*) AS count FROM audit_events").get().count;
+    const originalFetch = globalThis.fetch;
+    let externalCalls = 0;
+    globalThis.fetch = async () => {
+      externalCalls += 1;
+      throw new Error("Recuperação após opt-out não deve acessar HTTP");
     };
-    assert.deepEqual(afterRetry, { outbound: "sent", webhook: { status: "processed", attempts: 2 } });
-
-    const replay = delivery(event);
-    await worker.queue(replay.batch, environment(d1));
-    assert.deepEqual(replay.counters, { ack: 1, retry: 0 });
-    assert.equal(externalCalls, 0);
-    assert.deepEqual(
-      {
+    try {
+      const worker = await builtWorker();
+      const retry = delivery(event);
+      await worker.queue(retry.batch, environment(d1));
+      assert.deepEqual(retry.counters, { ack: 1, retry: 0 });
+      assert.equal(optOutCommits, 1);
+      assert.equal(externalCalls, 0);
+      assert.deepEqual(
+        { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations WHERE id = 'conversation-fixture'").get() },
+        { mode: "closed", handoff_reason: null },
+      );
+      assert.equal(
+        sqlite.prepare(
+          `SELECT count(*) AS count FROM lead_records l JOIN conversations c
+             ON c.id = l.conversation_id AND c.workspace_id = l.workspace_id
+           WHERE l.stage = 'ready' AND c.opted_out_at IS NULL`,
+        ).get().count,
+        0,
+      );
+      assert.equal(
+        sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count,
+        checkpoint.leadSaved ? 1 : 0,
+      );
+      assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 0);
+      assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE id LIKE 'usage-openai:%'").get().count, 0);
+      assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events").get().count - auditsBefore, 1);
+      assert.deepEqual(
+        { ...sqlite.prepare(
+          "SELECT ai_replies, input_tokens, output_tokens, file_search_calls, cost_micros_usd, meta_messages FROM usage_monthly",
+        ).get() },
+        usageBefore,
+      );
+      assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'inbound-fixture'").get().status, "ignored");
+      const afterRetry = {
         outbound: sqlite.prepare(
           "SELECT status FROM messages WHERE id = 'out:inbound-fixture:purchase-ready'",
         ).get().status,
         webhook: { ...sqlite.prepare("SELECT status, attempts FROM webhook_events WHERE id = 'webhook-fixture'").get() },
-      },
-      afterRetry,
-    );
-    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count, 0);
-    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 0);
-    if (process.env.UMI_QUALIFICATION_QA === "1") {
-      console.log(JSON.stringify({
-        scenario: "purchase-ready-opted-out-recovery",
-        externalCalls,
-        leadReady: 0,
-        conversation: { mode: "closed", handoffReason: null },
-        handoffAudits: 0,
-        retry: retry.counters,
-        replay: replay.counters,
-        ...afterRetry,
-      }));
+      };
+      assert.deepEqual(afterRetry, { outbound: checkpoint.status, webhook: { status: "processed", attempts: 2 } });
+
+      const replay = delivery(event);
+      await worker.queue(replay.batch, environment(d1));
+      assert.deepEqual(replay.counters, { ack: 1, retry: 0 });
+      assert.equal(externalCalls, 0);
+      assert.deepEqual(
+        {
+          outbound: sqlite.prepare(
+            "SELECT status FROM messages WHERE id = 'out:inbound-fixture:purchase-ready'",
+          ).get().status,
+          webhook: { ...sqlite.prepare("SELECT status, attempts FROM webhook_events WHERE id = 'webhook-fixture'").get() },
+        },
+        afterRetry,
+      );
+      assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events").get().count - auditsBefore, 1);
+      if (process.env.UMI_QUALIFICATION_QA === "1") {
+        console.log(JSON.stringify({
+          scenario: `purchase-ready-${checkpoint.scenario}-opt-out-race`,
+          optOutCommits,
+          externalCalls,
+          visibleReady: 0,
+          storedReady: checkpoint.leadSaved ? 1 : 0,
+          conversation: { mode: "closed", handoffReason: null },
+          auditDelta: 1,
+          usageDelta: 0,
+          retry: retry.counters,
+          replay: replay.counters,
+          ...afterRetry,
+        }));
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
     }
+  });
+}
+
+test("Queue mascara readiness quando o opt-out vence depois da transição", { concurrency: false }, async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  const readyEvent = seed(sqlite);
+  seedReadyRecovery(sqlite, readyEvent, "sent");
+  const originalFetch = globalThis.fetch;
+  let externalCalls = 0;
+  globalThis.fetch = async () => {
+    externalCalls += 1;
+    throw new Error("Transições recuperadas não devem acessar HTTP");
+  };
+  try {
+    const worker = await builtWorker();
+    const readiness = delivery(readyEvent);
+    await worker.queue(readiness.batch, environment(d1));
+    assert.deepEqual(readiness.counters, { ack: 1, retry: 0 });
+    assert.equal(sqlite.prepare("SELECT stage FROM lead_records").get().stage, "ready");
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations").get() },
+      { mode: "human", handoff_reason: "purchase_ready" },
+    );
+
+    const optOutEvent = seedFollowUp(sqlite, "after-ready", "SAIR");
+    const optOut = delivery(optOutEvent);
+    await worker.queue(optOut.batch, environment(d1));
+    assert.deepEqual(optOut.counters, { ack: 1, retry: 0 });
+    assert.equal(externalCalls, 0);
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations").get() },
+      { mode: "closed", handoff_reason: "purchase_ready" },
+    );
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count, 1);
+    assert.equal(
+      sqlite.prepare(
+        `SELECT count(*) AS count FROM lead_records l JOIN conversations c
+           ON c.id = l.conversation_id AND c.workspace_id = l.workspace_id
+         WHERE l.stage = 'ready' AND c.opted_out_at IS NULL`,
+      ).get().count,
+      0,
+    );
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 1);
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.opted_out'").get().count, 1);
   } finally {
     globalThis.fetch = originalFetch;
     sqlite.close();

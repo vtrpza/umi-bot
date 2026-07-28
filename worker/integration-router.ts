@@ -2476,22 +2476,60 @@ async function reconcilePurchaseReady(
       return;
     case "sent":
     case "rejected":
-    case "unknown":
-      await saveLead(
-        db,
-        event.workspaceId!,
-        row,
-        "ready",
-        result.decision.capturedAnswers,
-        result.decision.summary,
+    case "unknown": {
+      const workspaceId = event.workspaceId!;
+      const capturedAnswers = Object.fromEntries(
+        result.decision.capturedAnswers.map((item) => [item.questionId, item.value]),
       );
-      await automaticHandoff(
-        db,
-        event.workspaceId!,
-        row.conversation_id,
-        "purchase_ready",
-        event.entityId,
-      );
+      const transitioned = await db.batch([
+        db.prepare(
+          `UPDATE conversations SET mode = 'human', handoff_reason = 'purchase_ready',
+             updated_at = unixepoch() * 1000
+           WHERE id = ?1 AND workspace_id = ?2 AND opted_out_at IS NULL`,
+        ).bind(row.conversation_id, workspaceId),
+        db.prepare(
+          `INSERT INTO lead_records (id, workspace_id, conversation_id, stage, answers, summary)
+           SELECT ?1, ?2, ?3, 'ready', ?4, ?5 FROM conversations
+           WHERE id = ?3 AND workspace_id = ?2 AND opted_out_at IS NULL
+             AND mode = 'human' AND handoff_reason = 'purchase_ready'
+           ON CONFLICT(workspace_id, conversation_id) DO UPDATE SET
+             stage = 'ready', answers = json_patch(
+               CASE WHEN json_valid(lead_records.answers) THEN lead_records.answers ELSE '{}' END,
+               excluded.answers
+             ),
+             summary = coalesce(excluded.summary, lead_records.summary),
+             updated_at = unixepoch() * 1000
+           WHERE EXISTS (SELECT 1 FROM conversations c WHERE c.id = ?3 AND c.workspace_id = ?2
+             AND c.opted_out_at IS NULL AND c.mode = 'human' AND c.handoff_reason = 'purchase_ready')`,
+        ).bind(
+          crypto.randomUUID(), workspaceId, row.conversation_id,
+          JSON.stringify(capturedAnswers), result.decision.summary,
+        ),
+        db.prepare(
+          `UPDATE messages SET status = 'ignored', updated_at = unixepoch() * 1000
+           WHERE workspace_id = ?1 AND conversation_id = ?2 AND direction = 'outbound'
+             AND id LIKE 'out:%' AND status = 'pending'
+             AND EXISTS (SELECT 1 FROM conversations c WHERE c.id = ?2 AND c.workspace_id = ?1
+               AND c.opted_out_at IS NULL AND c.mode = 'human' AND c.handoff_reason = 'purchase_ready')`,
+        ).bind(workspaceId, row.conversation_id),
+        db.prepare(
+          `INSERT OR IGNORE INTO audit_events (id, workspace_id, actor_user_id, kind, metadata)
+           SELECT ?1, ?2, NULL, 'conversation.auto_handoff', ?3 FROM conversations
+           WHERE id = ?4 AND workspace_id = ?2 AND opted_out_at IS NULL
+             AND mode = 'human' AND handoff_reason = 'purchase_ready'`,
+        ).bind(
+          `handoff:${event.entityId}`,
+          workspaceId,
+          JSON.stringify({ conversationId: row.conversation_id, reason: "purchase_ready" }),
+          row.conversation_id,
+        ),
+      ]);
+      if (transitioned[0].meta.changes !== 1) {
+        await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1 AND status = 'received'")
+          .bind(row.message_id).run();
+      }
+      return;
+    }
   }
 }
 
@@ -3298,7 +3336,6 @@ async function processWhatsAppInbound(
   if (!row) throw new Error("inbound_dependency_missing");
 
   const recoveredResult = await persistedAgentResult(db, event);
-  if (recoveredResult) await recordAgentUsage(db, event, recoveredResult);
 
   if (row.content_expires_at !== null && row.content_expires_at <= Date.now()) {
     await db.prepare(
@@ -3513,8 +3550,8 @@ async function processWhatsAppInbound(
       leadState,
     });
     result = await persistAgentResult(db, event, result);
+    await recordAgentUsage(db, event, result);
   }
-  await recordAgentUsage(db, event, result);
   if (isPurchaseReadyDecision(result)) {
     const sendResult = await sendWhatsAppReplyResult(
       db,
