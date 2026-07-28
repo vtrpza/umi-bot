@@ -155,6 +155,50 @@ function snapshot(sqlite) {
   };
 }
 
+function seedFollowUp(sqlite, suffix, body = "Sim, quero essa opção") {
+  const now = Date.now() + 1_000;
+  const messageId = `inbound-${suffix}`;
+  const providerId = `wamid.inbound.${suffix}`;
+  const eventKey = `meta:event:${suffix}`;
+  sqlite.prepare(
+    `INSERT INTO messages
+       (id, workspace_id, conversation_id, meta_message_id, direction, type, body, status,
+        provider_timestamp, content_expires_at, created_at, updated_at)
+     VALUES (?1, 'workspace-fixture', 'conversation-fixture', ?2, 'inbound', 'text', ?3,
+       'received', ?4, ?5, ?4, ?4)`,
+  ).run(messageId, providerId, body, now, now + 86_400_000);
+  sqlite.prepare(
+    `INSERT INTO webhook_events
+       (id, workspace_id, provider, event_id, kind, entity_id, status, received_at, updated_at)
+     VALUES (?1, 'workspace-fixture', 'meta', ?2, 'meta.message.received', ?3, 'queued', ?4, ?4)`,
+  ).run(`webhook-${suffix}`, eventKey, providerId, now);
+  return {
+    provider: "meta",
+    kind: "meta.message.received",
+    eventKey,
+    workspaceId: "workspace-fixture",
+    entityId: providerId,
+    receivedAt: new Date(now).toISOString(),
+  };
+}
+
+function readyDecision() {
+  return {
+    action: "reply", replyText: "ignorado", reasonCode: "purchase_ready",
+    qualificationStage: "ready", capturedAnswers: [{ questionId: "q1", value: "Manutenção" }],
+    summary: "Confirmou interesse.", productIds: [], replyAsAudio: false,
+  };
+}
+
+function agentResult(decision = readyDecision()) {
+  return {
+    decision,
+    sources: [],
+    model: "gpt-test",
+    usage: { inputTokens: 1, outputTokens: 1, fileSearchCalls: 0, costMicrosUsd: 0 },
+  };
+}
+
 test("Queue persiste a qualificação collecting e torna o replay inerte", { concurrency: false }, async () => {
   const { sqlite, d1 } = await migratedDatabase();
   const event = seed(sqlite);
@@ -217,6 +261,329 @@ test("Queue persiste a qualificação collecting e torna o replay inerte", { con
     if (process.env.UMI_QUALIFICATION_QA === "1") {
       console.log(JSON.stringify({ scenario: "happy-replay", happy: afterFirst, first: first.counters, calls, replay: replay.counters }));
     }
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
+test("Queue confirma interesse explícito com acknowledgement único e readiness monotônica", { concurrency: false }, async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  const firstEvent = seed(sqlite);
+  const decisions = [
+    {
+      action: "reply", replyText: "A manutenção é para qual equipamento?", reasonCode: "collect_equipment",
+      qualificationStage: "collecting", capturedAnswers: [{ questionId: "q1", value: "Manutenção" }],
+      summary: "Solicitou manutenção.", productIds: [], replyAsAudio: false,
+    },
+    {
+      action: "reply", replyText: "texto que não deve ser enviado", reasonCode: "purchase_ready",
+      qualificationStage: "ready", capturedAnswers: [{ questionId: "q1", value: "Manutenção industrial" }],
+      summary: "Confirmou que quer avançar.", productIds: ["produto-invalido"], replyAsAudio: true,
+    },
+  ];
+  const capturedRequests = [];
+  const sentBodies = [];
+  const calls = { moderation: 0, responses: 0, graph: 0 };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/moderations")) {
+      calls.moderation += 1;
+      return Response.json({ results: [{ flagged: false }] });
+    }
+    if (url.endsWith("/responses")) {
+      calls.responses += 1;
+      capturedRequests.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        output_text: JSON.stringify(decisions.shift()),
+        usage: { input_tokens: 12, output_tokens: 5 },
+      });
+    }
+    if (/^https:\/\/graph\.facebook\.com\/v21\.0\/100000000002\/messages$/.test(url)) {
+      calls.graph += 1;
+      sentBodies.push(JSON.parse(String(init?.body)).text.body);
+      return Response.json({ messages: [{ id: `wamid.outbound.${calls.graph}` }] });
+    }
+    throw new Error(`Unexpected HTTP target: ${url}`);
+  };
+
+  try {
+    const worker = await builtWorker();
+    const first = delivery(firstEvent);
+    await worker.queue(first.batch, environment(d1));
+    assert.deepEqual(first.counters, { ack: 1, retry: 0 });
+
+    const readyEvent = seedFollowUp(sqlite, "ready");
+    const ready = delivery(readyEvent);
+    await worker.queue(ready.batch, environment(d1));
+    assert.deepEqual(ready.counters, { ack: 1, retry: 0 });
+    assert.match(JSON.stringify(capturedRequests[1]), /Solicitou manutenção/);
+    assert.equal(sentBodies.filter((body) => body.endsWith("Perfeito! Vou chamar uma pessoa da equipe para continuar com você.")).length, 1);
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT stage, answers, summary FROM lead_records WHERE conversation_id = 'conversation-fixture'").get() },
+      { stage: "ready", answers: JSON.stringify({ q1: "Manutenção industrial" }), summary: "Confirmou que quer avançar." },
+    );
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations WHERE id = 'conversation-fixture'").get() },
+      { mode: "human", handoff_reason: "purchase_ready" },
+    );
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 1);
+    assert.deepEqual(calls, { moderation: 4, responses: 2, graph: 2 });
+
+    const replay = delivery(readyEvent);
+    await worker.queue(replay.batch, environment(d1));
+    assert.deepEqual(replay.counters, { ack: 1, retry: 0 });
+    assert.deepEqual(calls, { moderation: 4, responses: 2, graph: 2 });
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 1);
+    if (process.env.UMI_QUALIFICATION_QA === "1") {
+      console.log(JSON.stringify({
+        scenario: "purchase-ready-sent-replay",
+        acknowledgement: sentBodies.at(-1),
+        lead: { ...sqlite.prepare("SELECT stage, answers, summary FROM lead_records").get() },
+        conversation: { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations").get() },
+        calls,
+        replay: replay.counters,
+      }));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
+for (const transport of [
+  { name: "rejeitado", response: () => new Response("{}", { status: 400 }), status: "failed" },
+  { name: "incerto", response: () => Response.json({ messages: [] }), status: "send_unknown" },
+]) {
+  test(`Queue preserva interesse confirmado quando o acknowledgement é ${transport.name}`, { concurrency: false }, async () => {
+    const { sqlite, d1 } = await migratedDatabase();
+    const event = seed(sqlite);
+    const originalFetch = globalThis.fetch;
+    let graph = 0;
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/moderations")) return Response.json({ results: [{ flagged: false }] });
+      if (url.endsWith("/responses")) {
+        return Response.json({ output_text: JSON.stringify(readyDecision()), usage: { input_tokens: 1, output_tokens: 1 } });
+      }
+      if (url.includes("graph.facebook.com")) {
+        graph += 1;
+        return transport.response();
+      }
+      throw new Error(`Unexpected HTTP target: ${url}`);
+    };
+    try {
+      const worker = await builtWorker();
+      const attempt = delivery(event);
+      await worker.queue(attempt.batch, environment(d1));
+      assert.deepEqual(attempt.counters, { ack: 1, retry: 0 });
+      assert.equal(graph, 1);
+      assert.equal(sqlite.prepare("SELECT stage FROM lead_records").get().stage, "ready");
+      assert.deepEqual(
+        { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations").get() },
+        { mode: "human", handoff_reason: "purchase_ready" },
+      );
+      assert.equal(sqlite.prepare("SELECT status FROM messages WHERE direction = 'outbound'").get().status, transport.status);
+      if (process.env.UMI_QUALIFICATION_QA === "1") {
+        console.log(JSON.stringify({
+          scenario: `purchase-ready-${transport.name}`,
+          stage: "ready",
+          mode: "human",
+          handoffReason: "purchase_ready",
+          outboundStatus: transport.status,
+          graph,
+        }));
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
+}
+
+for (const gate of ["stale", "blocked"]) {
+  test(`Queue não promove nem faz handoff quando o turno fica ${gate}`, { concurrency: false }, async () => {
+    const { sqlite, d1 } = await migratedDatabase();
+    const event = seed(sqlite);
+    const originalFetch = globalThis.fetch;
+    let graph = 0;
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/moderations")) return Response.json({ results: [{ flagged: false }] });
+      if (url.endsWith("/responses")) {
+        if (gate === "stale") seedFollowUp(sqlite, "became-newer", "Nova mensagem concorrente");
+        else sqlite.prepare("UPDATE conversations SET opted_out_at = ? WHERE id = 'conversation-fixture'").run(Date.now());
+        return Response.json({ output_text: JSON.stringify(readyDecision()), usage: { input_tokens: 1, output_tokens: 1 } });
+      }
+      if (url.includes("graph.facebook.com")) graph += 1;
+      throw new Error(`Unexpected HTTP target: ${url}`);
+    };
+    try {
+      const worker = await builtWorker();
+      const attempt = delivery(event);
+      await worker.queue(attempt.batch, environment(d1));
+      assert.deepEqual(attempt.counters, { ack: 1, retry: 0 });
+      assert.equal(graph, 0);
+      assert.equal(sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count, 0);
+      assert.equal(sqlite.prepare("SELECT handoff_reason FROM conversations WHERE id = 'conversation-fixture'").get().handoff_reason, null);
+      assert.equal(sqlite.prepare("SELECT count(*) AS count FROM audit_events WHERE kind = 'conversation.auto_handoff'").get().count, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+      sqlite.close();
+    }
+  });
+}
+
+test("Queue recupera acknowledgement pending como send_unknown sem reenviar", { concurrency: false }, async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  const event = seed(sqlite);
+  const result = agentResult();
+  sqlite.prepare(
+    `UPDATE webhook_events SET status = 'failed', attempts = 1, result_json = ?, result_expires_at = ?
+     WHERE event_id = ?`,
+  ).run(JSON.stringify(result), Date.now() + 60_000, event.eventKey);
+  sqlite.prepare(
+    `INSERT INTO messages
+       (id, workspace_id, conversation_id, direction, type, body, status, content_expires_at)
+     VALUES ('out:inbound-fixture:purchase-ready', 'workspace-fixture', 'conversation-fixture',
+       'outbound', 'text', 'Perfeito! Vou chamar uma pessoa da equipe para continuar com você.', 'pending', ?)`,
+  ).run(Date.now() + 60_000);
+  const originalFetch = globalThis.fetch;
+  let escaped = 0;
+  globalThis.fetch = async () => {
+    escaped += 1;
+    throw new Error("Retry recuperado não deve acessar HTTP");
+  };
+  try {
+    const worker = await builtWorker();
+    const retry = delivery(event);
+    await worker.queue(retry.batch, environment(d1));
+    assert.deepEqual(retry.counters, { ack: 1, retry: 0 });
+    assert.equal(escaped, 0);
+    assert.equal(sqlite.prepare("SELECT status FROM messages WHERE id = 'out:inbound-fixture:purchase-ready'").get().status, "send_unknown");
+    assert.equal(sqlite.prepare("SELECT stage FROM lead_records").get().stage, "ready");
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations").get() },
+      { mode: "human", handoff_reason: "purchase_ready" },
+    );
+    if (process.env.UMI_QUALIFICATION_QA === "1") {
+      console.log(JSON.stringify({
+        scenario: "purchase-ready-pending-recovery",
+        outboundStatus: "send_unknown",
+        stage: "ready",
+        mode: "human",
+        handoffReason: "purchase_ready",
+        externalCalls: escaped,
+      }));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
+test("Queue nunca rebaixa ready em decisão ou handoff posterior", { concurrency: false }, async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  const firstEvent = seed(sqlite);
+  sqlite.prepare(
+    `INSERT INTO lead_records (id, workspace_id, conversation_id, stage, answers, summary)
+     VALUES ('lead-ready', 'workspace-fixture', 'conversation-fixture', 'ready', '{}', 'Já confirmou.')`,
+  ).run();
+  const decisions = [{
+    action: "reply", replyText: "Posso ajudar em algo mais?", reasonCode: "follow_up",
+    qualificationStage: "qualified", capturedAnswers: [], summary: "Atualizado.", productIds: [], replyAsAudio: false,
+  }];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/moderations")) return Response.json({ results: [{ flagged: false }] });
+    if (url.endsWith("/responses")) return Response.json({ output_text: JSON.stringify(decisions.shift()), usage: { input_tokens: 1, output_tokens: 1 } });
+    if (url.includes("graph.facebook.com")) return Response.json({ messages: [{ id: "wamid.outbound.later" }] });
+    throw new Error(`Unexpected HTTP target: ${url}`);
+  };
+  try {
+    const worker = await builtWorker();
+    const later = delivery(firstEvent);
+    await worker.queue(later.batch, environment(d1));
+    assert.deepEqual(later.counters, { ack: 1, retry: 0 });
+    assert.equal(sqlite.prepare("SELECT stage FROM lead_records").get().stage, "ready");
+
+    sqlite.prepare("UPDATE conversations SET mode = 'bot', handoff_reason = NULL WHERE id = 'conversation-fixture'").run();
+    const humanEvent = seedFollowUp(sqlite, "human", "HUMANO");
+    const human = delivery(humanEvent);
+    await worker.queue(human.batch, environment(d1));
+    assert.deepEqual(human.counters, { ack: 1, retry: 0 });
+    assert.equal(sqlite.prepare("SELECT stage FROM lead_records").get().stage, "ready");
+    assert.equal(sqlite.prepare("SELECT handoff_reason FROM conversations").get().handoff_reason, "human_requested");
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
+test("Queue mantém confirmação ambígua fora de ready", { concurrency: false }, async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  const event = seed(sqlite);
+  sqlite.prepare("UPDATE messages SET body = 'sim' WHERE id = 'inbound-fixture'").run();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/moderations")) return Response.json({ results: [{ flagged: false }] });
+    if (url.endsWith("/responses")) {
+      return Response.json({
+        output_text: JSON.stringify({
+          action: "reply", replyText: "Você quer avançar com esta opção?", reasonCode: "clarify_next_step",
+          qualificationStage: "collecting", capturedAnswers: [], summary: "Confirmação ambígua.",
+          productIds: [], replyAsAudio: false,
+        }),
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+    }
+    if (url.includes("graph.facebook.com")) return Response.json({ messages: [{ id: "wamid.outbound.ambiguous" }] });
+    throw new Error(`Unexpected HTTP target: ${url}`);
+  };
+  try {
+    const worker = await builtWorker();
+    const attempt = delivery(event);
+    await worker.queue(attempt.batch, environment(d1));
+    assert.deepEqual(attempt.counters, { ack: 1, retry: 0 });
+    assert.equal(sqlite.prepare("SELECT stage FROM lead_records").get().stage, "collecting");
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations").get() },
+      { mode: "bot", handoff_reason: null },
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    sqlite.close();
+  }
+});
+
+test("Queue encerra falha persistente do modelo sem promover ready", { concurrency: false }, async () => {
+  const { sqlite, d1 } = await migratedDatabase();
+  const event = seed(sqlite);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/moderations")) return Response.json({ results: [{ flagged: false }] });
+    if (url.endsWith("/responses")) return new Response("{}", { status: 500 });
+    throw new Error(`Unexpected HTTP target: ${url}`);
+  };
+  try {
+    const worker = await builtWorker();
+    const first = delivery(event);
+    await worker.queue(first.batch, environment(d1));
+    assert.deepEqual(first.counters, { ack: 0, retry: 1 });
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count, 0);
+
+    const second = delivery(event);
+    await worker.queue(second.batch, environment(d1));
+    assert.deepEqual(second.counters, { ack: 1, retry: 0 });
+    assert.equal(sqlite.prepare("SELECT count(*) AS count FROM lead_records WHERE stage = 'ready'").get().count, 0);
+    assert.deepEqual(
+      { ...sqlite.prepare("SELECT mode, handoff_reason FROM conversations").get() },
+      { mode: "human", handoff_reason: "integration_failed" },
+    );
   } finally {
     globalThis.fetch = originalFetch;
     sqlite.close();

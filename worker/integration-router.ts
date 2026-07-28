@@ -51,6 +51,7 @@ import {
   synthesizeSpeech,
   transcribeAudio,
   type AgentCatalogItem,
+  type AgentLeadState,
   type AgentMessage,
   type AgentRunResult,
 } from "./openai";
@@ -2169,10 +2170,13 @@ async function automaticHandoff(
     ).bind(workspaceId, conversationId),
     db.prepare(
       `INSERT INTO lead_records (id, workspace_id, conversation_id, stage)
-       VALUES (?1, ?2, ?3, 'handoff')
+       VALUES (?1, ?2, ?3, CASE WHEN ?4 = 'purchase_ready' THEN 'ready' ELSE 'handoff' END)
        ON CONFLICT(workspace_id, conversation_id) DO UPDATE SET
-         stage = 'handoff', updated_at = unixepoch() * 1000`,
-    ).bind(crypto.randomUUID(), workspaceId, conversationId),
+         stage = CASE
+           WHEN lead_records.stage = 'ready' OR ?4 = 'purchase_ready' THEN 'ready'
+           ELSE 'handoff' END,
+         updated_at = unixepoch() * 1000`,
+    ).bind(crypto.randomUUID(), workspaceId, conversationId, reason),
   ]);
   await recordAudit(
     db,
@@ -2248,7 +2252,7 @@ function storedAgentResult(value: string | null): AgentRunResult | null {
     !["reply", "handoff", "ignore"].includes(String(decision.action))
     || (decision.replyText !== null && typeof decision.replyText !== "string")
     || typeof decision.reasonCode !== "string"
-    || !["new", "collecting", "qualified", "handoff"].includes(String(decision.qualificationStage))
+    || !["new", "collecting", "qualified", "handoff", "ready"].includes(String(decision.qualificationStage))
     || captured.length > 3
     || captured.some((item) => !isRecord(item) || !/^q[1-3]$/.test(String(item.questionId)) || typeof item.value !== "string")
     || productIds.length > 3
@@ -2260,6 +2264,10 @@ function storedAgentResult(value: string | null): AgentRunResult | null {
     || typeof parsed.model !== "string"
     || [usage.inputTokens, usage.outputTokens, usage.fileSearchCalls, usage.costMicrosUsd]
       .some((number) => typeof number !== "number" || !Number.isFinite(number) || number < 0)
+    || (decision.qualificationStage === "ready"
+      && (decision.action !== "reply" || decision.reasonCode !== "purchase_ready"
+        || productIds.length !== 0 || decision.replyAsAudio !== false))
+    || (decision.reasonCode === "purchase_ready" && decision.qualificationStage !== "ready")
   ) return null;
   return parsed as AgentRunResult;
 }
@@ -2368,7 +2376,7 @@ async function saveLead(
   db: Database,
   workspaceId: string,
   row: InboundRow,
-  stage: "new" | "collecting" | "qualified" | "handoff",
+  stage: "new" | "collecting" | "qualified" | "handoff" | "ready",
   captured: Array<{ questionId: string; value: string }>,
   summary: string | null,
   preserveStage = false,
@@ -2390,7 +2398,10 @@ async function saveLead(
     `INSERT INTO lead_records (id, workspace_id, conversation_id, stage, answers, summary)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
      ON CONFLICT(workspace_id, conversation_id) DO UPDATE SET
-       stage = CASE WHEN ?7 THEN lead_records.stage ELSE excluded.stage END,
+       stage = CASE
+         WHEN lead_records.stage = 'ready' THEN 'ready'
+         WHEN ?7 THEN lead_records.stage
+         ELSE excluded.stage END,
        answers = excluded.answers,
        summary = coalesce(excluded.summary, lead_records.summary),
        updated_at = unixepoch() * 1000`,
@@ -2400,14 +2411,110 @@ async function saveLead(
   ).run();
 }
 
-async function sendWhatsAppReply(
+async function leadStateForAgent(
+  db: Database,
+  workspaceId: string,
+  conversationId: string,
+  configuredQuestions: readonly string[],
+): Promise<AgentLeadState | undefined> {
+  const row = await db.prepare(
+    `SELECT stage, answers, summary FROM lead_records
+     WHERE workspace_id = ?1 AND conversation_id = ?2 LIMIT 1`,
+  ).bind(workspaceId, conversationId).first<{ stage: string; answers: string; summary: string | null }>();
+  if (!row) return undefined;
+  let stage: AgentLeadState["stage"];
+  switch (row.stage) {
+    case "new":
+    case "collecting":
+    case "qualified":
+    case "handoff":
+    case "ready":
+      stage = row.stage;
+      break;
+    default:
+      return undefined;
+  }
+  let parsedAnswers: Record<string, string> = {};
+  try {
+    const parsed: unknown = JSON.parse(row.answers);
+    if (isRecord(parsed)) {
+      parsedAnswers = Object.fromEntries(
+        Object.entries(parsed).filter(([key, value]) => {
+          const index = Number(key.slice(1));
+          return /^q[1-3]$/.test(key)
+            && index <= configuredQuestions.length
+            && typeof value === "string";
+        }).map(([key, value]) => [key, String(value).slice(0, 500)]),
+      );
+    }
+  } catch {
+    parsedAnswers = {};
+  }
+  return {
+    stage,
+    answers: parsedAnswers,
+    summary: row.summary?.slice(0, 800) ?? null,
+  };
+}
+
+function isPurchaseReadyDecision(result: AgentRunResult): boolean {
+  return result.decision.action === "reply"
+    && result.decision.qualificationStage === "ready"
+    && result.decision.reasonCode === "purchase_ready";
+}
+
+async function reconcilePurchaseReady(
+  db: Database,
+  event: IntegrationEvent,
+  row: InboundRow,
+  result: AgentRunResult,
+  sendResult: WhatsAppReplyResult,
+): Promise<void> {
+  switch (sendResult.kind) {
+    case "stale":
+    case "blocked":
+      return;
+    case "sent":
+    case "rejected":
+    case "unknown":
+      await saveLead(
+        db,
+        event.workspaceId!,
+        row,
+        "ready",
+        result.decision.capturedAnswers,
+        result.decision.summary,
+      );
+      await automaticHandoff(
+        db,
+        event.workspaceId!,
+        row.conversation_id,
+        "purchase_ready",
+        event.entityId,
+      );
+  }
+}
+
+type WhatsAppReplyResult =
+  | { readonly kind: "sent" }
+  | { readonly kind: "stale" }
+  | { readonly kind: "blocked" }
+  | { readonly kind: "rejected" }
+  | { readonly kind: "unknown" };
+
+function replySucceeded(result: WhatsAppReplyResult): boolean {
+  return result.kind === "sent";
+}
+
+async function sendWhatsAppReplyResult(
   db: Database,
   env: Env,
   event: IntegrationEvent,
   row: InboundRow,
   text: string,
   suffix?: string,
-): Promise<boolean> {
+  recoveredAttempts = 1,
+): Promise<WhatsAppReplyResult> {
   const disclosure = row.disclosure_sent_at === null
     ? `${agentDisclosure(env, row)}\n\n`
     : "";
@@ -2442,19 +2549,32 @@ async function sendWhatsAppReply(
     const existing = await db.prepare(
       "SELECT status FROM messages WHERE id = ?1 AND workspace_id = ?2 LIMIT 1",
     ).bind(localId, event.workspaceId).first<string>("status");
-    if (["sent", "delivered", "read"].includes(existing ?? "")) return true;
-    if (!existing) return false;
-    await db.batch([
-      db.prepare(
+    if (["sent", "delivered", "read"].includes(existing ?? "")) return { kind: "sent" };
+    if (existing === "failed") return { kind: "rejected" };
+    if (existing === "send_unknown") return { kind: "unknown" };
+    if (!existing) {
+      const newer = await db.prepare(
+        `SELECT 1 AS found FROM messages WHERE workspace_id = ?1 AND conversation_id = ?2
+         AND direction = 'inbound' AND status = 'received' AND (
+           coalesce(provider_timestamp, created_at) > ?3
+           OR (coalesce(provider_timestamp, created_at) = ?3 AND created_at > ?4)
+         ) LIMIT 1`,
+      ).bind(
+        event.workspaceId,
+        row.conversation_id,
+        row.provider_timestamp ?? row.message_created_at,
+        row.message_created_at,
+      ).first<number>("found");
+      return { kind: newer ? "stale" : "blocked" };
+    }
+    if (existing === "pending" && recoveredAttempts >= 2) {
+      await db.prepare(
         `UPDATE messages SET status = 'send_unknown', updated_at = unixepoch() * 1000
-         WHERE id = ?1 AND status = 'pending'`,
-      ).bind(localId),
-      db.prepare(
-        `UPDATE conversations SET mode = 'human', updated_at = unixepoch() * 1000
-         WHERE id = ?1 AND workspace_id = ?2`,
-      ).bind(row.conversation_id, event.workspaceId),
-    ]);
-    return false;
+         WHERE id = ?1 AND workspace_id = ?2 AND status = 'pending'`,
+      ).bind(localId, event.workspaceId).run();
+      return { kind: "unknown" };
+    }
+    return { kind: "blocked" };
   }
 
   const stillAllowed = await db.prepare(
@@ -2481,7 +2601,19 @@ async function sendWhatsAppReply(
     await db.prepare(
       "UPDATE messages SET status = 'ignored', updated_at = unixepoch() * 1000 WHERE id = ?1 AND status = 'pending'",
     ).bind(localId).run();
-    return false;
+    const newer = await db.prepare(
+      `SELECT 1 AS found FROM messages WHERE workspace_id = ?1 AND conversation_id = ?2
+       AND direction = 'inbound' AND status = 'received' AND (
+         coalesce(provider_timestamp, created_at) > ?3
+         OR (coalesce(provider_timestamp, created_at) = ?3 AND created_at > ?4)
+       ) LIMIT 1`,
+    ).bind(
+      event.workspaceId,
+      row.conversation_id,
+      row.provider_timestamp ?? row.message_created_at,
+      row.message_created_at,
+    ).first<number>("found");
+    return { kind: newer ? "stale" : "blocked" };
   }
 
   let sent: Awaited<ReturnType<typeof sendWhatsAppTextTransport>>;
@@ -2509,7 +2641,7 @@ async function sendWhatsAppReply(
          WHERE id = ?1 AND workspace_id = ?2`,
       ).bind(row.conversation_id, event.workspaceId),
     ]);
-    return false;
+    return { kind: status === "send_unknown" ? "unknown" : "rejected" };
   }
 
   try {
@@ -2539,7 +2671,7 @@ async function sendWhatsAppReply(
     } catch {
       console.error(JSON.stringify({ event: "agent_message_status_unknown" }));
     }
-    return false;
+    return { kind: "unknown" };
   }
 
   const accounting = await Promise.allSettled([
@@ -2556,7 +2688,25 @@ async function sendWhatsAppReply(
   if (accounting.some((result) => result.status === "rejected")) {
     console.error(JSON.stringify({ event: "agent_post_send_accounting_failed" }));
   }
-  return true;
+  return { kind: "sent" };
+}
+
+async function sendWhatsAppReply(
+  db: Database,
+  env: Env,
+  event: IntegrationEvent,
+  row: InboundRow,
+  text: string,
+  suffix?: string,
+): Promise<boolean> {
+  const result = await sendWhatsAppReplyResult(db, env, event, row, text, suffix, 2);
+  if (result.kind === "rejected" || result.kind === "unknown") {
+    await db.prepare(
+      `UPDATE conversations SET mode = 'human', updated_at = unixepoch() * 1000
+       WHERE id = ?1 AND workspace_id = ?2`,
+    ).bind(row.conversation_id, event.workspaceId).run();
+  }
+  return replySucceeded(result);
 }
 
 async function sendWhatsAppMediaReply(
@@ -3117,7 +3267,12 @@ async function handleConsentCommand(
   return true;
 }
 
-async function processWhatsAppInbound(db: Database, env: Env, event: IntegrationEvent): Promise<void> {
+async function processWhatsAppInbound(
+  db: Database,
+  env: Env,
+  event: IntegrationEvent,
+  claimAttempts: number,
+): Promise<void> {
   const row = await db.prepare(
     `SELECT m.id AS message_id, m.created_at AS message_created_at,
        CASE WHEN m.content_expires_at IS NULL OR m.content_expires_at > unixepoch() * 1000
@@ -3182,6 +3337,19 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
   if (!currentConversation) throw new Error("conversation_dependency_missing");
   row.mode = currentConversation.mode;
   row.opted_out_at = currentConversation.opted_out_at;
+  if (recoveredResult && isPurchaseReadyDecision(recoveredResult)) {
+    const recoveredSend = await sendWhatsAppReplyResult(
+      db,
+      env,
+      event,
+      row,
+      "Perfeito! Vou chamar uma pessoa da equipe para continuar com você.",
+      "purchase-ready",
+      claimAttempts,
+    );
+    await reconcilePurchaseReady(db, event, row, recoveredResult, recoveredSend);
+    return;
+  }
   if (row.opted_out_at !== null) {
     await db.prepare("UPDATE messages SET status = 'ignored' WHERE id = ?1").bind(row.message_id).run();
     return;
@@ -3320,6 +3488,13 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
     }
   }
   const catalog = await workspaceCatalog(db, event.workspaceId!);
+  const configuredQuestions = parseQuestions(row.questions_json);
+  const leadState = await leadStateForAgent(
+    db,
+    event.workspaceId!,
+    row.conversation_id,
+    configuredQuestions,
+  );
   let result = await persistedAgentResult(db, event);
   if (!result) {
     result = await runAgentDecision(env, {
@@ -3329,16 +3504,30 @@ async function processWhatsAppInbound(db: Database, env: Env, event: Integration
         businessDescription: row.business_description,
         tone: row.tone,
         instructions: row.instructions,
-        qualificationQuestions: parseQuestions(row.questions_json),
+        qualificationQuestions: configuredQuestions,
       },
       messages: history,
       catalog: catalog.map(agentCatalogItem),
       vectorStoreId: row.vector_store_id,
       safetyIdentity: row.contact_id,
+      leadState,
     });
     result = await persistAgentResult(db, event, result);
   }
   await recordAgentUsage(db, event, result);
+  if (isPurchaseReadyDecision(result)) {
+    const sendResult = await sendWhatsAppReplyResult(
+      db,
+      env,
+      event,
+      row,
+      "Perfeito! Vou chamar uma pessoa da equipe para continuar com você.",
+      "purchase-ready",
+      claimAttempts,
+    );
+    await reconcilePurchaseReady(db, event, row, result, sendResult);
+    return;
+  }
   await saveLead(
     db,
     event.workspaceId!,
@@ -3575,7 +3764,7 @@ export async function processIntegrationBatch(batch: MessageBatch<unknown>, env:
       continue;
     }
     try {
-      if (event.kind.endsWith(".message.received")) await processWhatsAppInbound(db, env, event);
+      if (event.kind.endsWith(".message.received")) await processWhatsAppInbound(db, env, event, claim.attempts);
       else if (event.kind.endsWith(".status.updated")) await processWhatsAppStatus(db, event, claim.storedKind);
       else if (event.kind === "baileys.connection.updated" && claim.storedKind.endsWith(":cleanup")) {
         await cleanupRejectedBaileysConnection(env, event.entityId);
