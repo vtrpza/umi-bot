@@ -421,7 +421,7 @@ function isPrivateRoute(path: string): boolean {
     || /^\/api\/catalog\/[^/]+$/.test(path)
     || /^\/api\/media\/(?:product|message)\/[^/]+$/.test(path)
     || path === "/api/conversations"
-    || /^\/api\/conversations\/[^/]+\/(messages|handoff|resume|close)$/.test(path)
+    || /^\/api\/conversations\/[^/]+\/(messages|read|handoff|resume|close)$/.test(path)
     || path === "/api/account/export"
     || path === "/api/account"
     || path === "/api/admin/overview";

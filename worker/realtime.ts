@@ -54,9 +54,7 @@ export class WorkspaceRealtime extends DurableObject<Env> {
     socket.close(1008, "unsupported_message");
   }
 
-  webSocketClose(socket: WebSocket, code: number, reason: string): void {
-    socket.close(code, reason);
-  }
+  webSocketClose(): void {}
 }
 
 export async function notifyWorkspace(

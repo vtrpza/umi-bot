@@ -133,3 +133,16 @@ test("workspace realtime stays authenticated and D1 remains the snapshot source"
   assert.match(page, /new WebSocket\(`\$\{protocol\}/);
   assert.match(page, /setInterval\(\(\) => void sync\(resources\), 15_000\)/);
 });
+
+test("workspace realtime close callback does not close the socket again", async () => {
+  const built = new URL("../dist/server/index.js", import.meta.url);
+  built.searchParams.set("realtime-close-test", `${process.pid}-${Date.now()}-${Math.random()}`);
+  const { WorkspaceRealtime } = await import(built.href);
+  const socket = {
+    close() {
+      throw new Error("socket.close must not run from webSocketClose");
+    },
+  };
+
+  assert.doesNotThrow(() => WorkspaceRealtime.prototype.webSocketClose.call({}, socket, 1000, "closed"));
+});

@@ -588,6 +588,28 @@ test("inbox expõe purchaseReady pelo lead do workspace sem alterar lista ou thr
     const ownerACookie = await sessionCookie("token-ready-a");
     const ownerBCookie = await sessionCookie("token-ready-b");
 
+    const markedRead = await request(worker, environment, "/api/conversations/conversation-ready/read", ownerACookie, {
+      method: "POST",
+      headers: { origin: "http://localhost" },
+    });
+    assert.equal(markedRead.status, 200);
+    assert.deepEqual(await markedRead.json(), {
+      conversation: { id: "conversation-ready", lastReadAt: now },
+    });
+    assert.equal(
+      sqlite.prepare("SELECT last_read_at FROM conversations WHERE id = ?").get("conversation-ready").last_read_at,
+      now,
+    );
+
+    const crossWorkspaceRead = await request(
+      worker,
+      environment,
+      "/api/conversations/conversation-ready/read",
+      ownerBCookie,
+      { method: "POST", headers: { origin: "http://localhost" } },
+    );
+    assert.equal(crossWorkspaceRead.status, 404);
+
     const firstPage = await request(worker, environment, "/api/conversations?limit=1", ownerACookie);
     assert.equal(firstPage.status, 200);
     const firstPayload = await firstPage.json();
