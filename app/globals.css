@@ -7042,6 +7042,10 @@ h3 {
     flex: 0 0 auto;
   }
 
+  .app-shell .dashboard-main:has(.inbox-redesign.is-open) .inbox-page-header {
+    display: none;
+  }
+
   .inbox-redesign-header h1 {
     max-width: 360px;
     font-size: clamp(35px, 11vw, 50px);
@@ -7069,6 +7073,15 @@ h3 {
 
   .inbox-redesign .thread-header {
     padding: 12px 14px;
+  }
+
+  .inbox-redesign.is-open .thread-header,
+  .inbox-redesign.is-open .thread-ownership-bar,
+  .inbox-redesign.is-open .thread-context-bar,
+  .inbox-redesign.is-open .thread-ready-banner,
+  .inbox-redesign.is-open .inbox-mode-bar,
+  .inbox-redesign.is-open .inbox-composer {
+    flex: 0 0 auto;
   }
 
   .inbox-redesign .thread-actions {

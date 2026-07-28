@@ -257,7 +257,7 @@ test("renderiza interesse confirmado sem esconder opt-out na inbox", async (t) =
   assert.match(css, /\.thread-ready-banner[\s\S]{0,500}overflow-wrap:\s*anywhere/);
 });
 
-test("prioriza opt-out no detalhe e reserva o compositor mobile", async () => {
+test("prioriza opt-out e preserva o espaço do detalhe mobile", async () => {
   const [experience, css] = await Promise.all([
     readFile(new URL("app/_components/umi-experience.tsx", root), "utf8"),
     readFile(new URL("app/globals.css", root), "utf8"),
@@ -272,4 +272,7 @@ test("prioriza opt-out no detalhe e reserva o compositor mobile", async () => {
   assert.match(threadDetail, /selectedConversation\.optedOutAt\s*\?\s*"Opt-out confirmado"\s*:/);
   assert.match(mobileInboxCss, /\.app-shell \.dashboard-main:has\(\.inbox-redesign\) \{[\s\S]{0,300}height: calc\(100dvh - 72px - env\(safe-area-inset-bottom\)\);/);
   assert.match(mobileInboxCss, /\.inbox-redesign \{[\s\S]{0,200}flex: 1 1 0;[\s\S]{0,100}height: auto;[\s\S]{0,100}min-height: 0;/);
+  assert.match(mobileInboxCss, /\.app-shell \.dashboard-main:has\(\.inbox-redesign\.is-open\) \.inbox-page-header \{[\s\S]{0,100}display: none;/);
+  assert.match(mobileInboxCss, /\.inbox-redesign\.is-open \.thread-header,[\s\S]{0,500}\.inbox-redesign\.is-open \.inbox-composer \{[\s\S]{0,100}flex: 0 0 auto;/);
+  assert.match(css, /\.thread-messages \{[\s\S]{0,300}flex: 1;[\s\S]{0,150}min-height: 0;[\s\S]{0,300}overflow-y: auto;/);
 });
